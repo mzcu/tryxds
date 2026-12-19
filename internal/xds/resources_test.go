@@ -10,6 +10,7 @@ import (
 	random "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/random/v3"
 	ringhash "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/ring_hash/v3"
 	roundrobin "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/round_robin/v3"
+	subset "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/subset/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/cache/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"google.golang.org/protobuf/proto"
@@ -179,7 +180,11 @@ func policyOf(t *testing.T, s mesh.Settings) proto.Message {
 	if err := c.ValidateAll(); err != nil {
 		t.Fatal(err)
 	}
-	config, err := c.LoadBalancingPolicy.Policies[0].TypedExtensionConfig.TypedConfig.UnmarshalNew()
+	var outer subset.Subset
+	if err := c.LoadBalancingPolicy.Policies[0].TypedExtensionConfig.TypedConfig.UnmarshalTo(&outer); err != nil {
+		t.Fatal(err)
+	}
+	config, err := outer.SubsetLbPolicy.Policies[0].TypedExtensionConfig.TypedConfig.UnmarshalNew()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +204,7 @@ func TestLoadBalancingPolicy(t *testing.T) {
 		if got := policyOf(t, s); !proto.Equal(got, want) {
 			t.Errorf("%s: %v", algorithm, got)
 		}
-		hash := first(t, outboundRoutes(s, nil).VirtualHosts[0].Routes, "").GetRoute().HashPolicy
+		hash := first(t, outboundRoutes(s).VirtualHosts[0].Routes, "").GetRoute().HashPolicy
 		if (len(hash) > 0) != (algorithm == mesh.RingHash) {
 			t.Errorf("%s: hash policy %v", algorithm, hash)
 		}

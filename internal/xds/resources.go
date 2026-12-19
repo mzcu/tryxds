@@ -12,6 +12,7 @@ import (
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	commonfault "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/fault/v3"
 	fault "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/fault/v3"
+	toMetadata "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_to_metadata/v3"
 	router "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	lbcommon "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/common/v3"
@@ -19,6 +20,7 @@ import (
 	random "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/random/v3"
 	ringhash "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/ring_hash/v3"
 	roundrobin "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/round_robin/v3"
+	subset "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/subset/v3"
 	previoushosts "github.com/envoyproxy/go-control-plane/envoy/extensions/retry/host/previous_hosts/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/cache/types"
@@ -27,6 +29,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"tryxds/internal/mesh"
@@ -58,11 +61,11 @@ func buildSnapshot(st mesh.State, self mesh.Instance) (*cache.Snapshot, error) {
 		resource.EndpointType: endpoints,
 		resource.ListenerType: {
 			httpListener(inbound, "0.0.0.0", mesh.InboundPort, httpFilter(faultFilter, &fault.HTTPFault{})),
-			httpListener(outbound, "127.0.0.1", mesh.OutboundPort, httpFilter(dtabFilter, dtabLua())),
+			httpListener(outbound, "127.0.0.1", mesh.OutboundPort, httpFilter(toMetadataFilter, &toMetadata.Config{})),
 		},
 		resource.RouteType: {
 			inboundRoutes(st.Settings.DeadlineMs, st.FaultsFor(self.ID)),
-			outboundRoutes(st.Settings, st.Instances),
+			outboundRoutes(st.Settings),
 		},
 	})
 	if err != nil {
@@ -95,7 +98,7 @@ func inboundRoutes(deadlineMs uint32, f mesh.Faults) *route.RouteConfiguration {
 }
 
 // outboundRoutes picks the destination service by Host header, and then its version.
-func outboundRoutes(s mesh.Settings, instances []mesh.Instance) *route.RouteConfiguration {
+func outboundRoutes(s mesh.Settings) *route.RouteConfiguration {
 	rc := &route.RouteConfiguration{Name: outbound}
 	var hash []*route.RouteAction_HashPolicy
 	if s.LoadBalancing.Algorithm == mesh.RingHash {
@@ -113,7 +116,12 @@ func outboundRoutes(s mesh.Settings, instances []mesh.Instance) *route.RouteConf
 	for _, svc := range mesh.Services {
 		routes := dtabErrors() // the first match counts
 		if svc != mesh.Services[0] {
-			routes = append(routes, dtabRoutes(svc, instances, s.DeadlineMs)...)
+			v2, v1 := action(svc), action(svc)
+			v2.ClusterSpecifier = &route.RouteAction_Cluster{Cluster: clusterName(svc, mesh.V2)}
+			v1.ClusterSpecifier = &route.RouteAction_Cluster{Cluster: clusterName(svc, mesh.V1)}
+			routes = append(routes,
+				dtabRoute(svc, mesh.IDPrefix(svc, mesh.V2), v2),
+				dtabRoute(svc, "", v1)) // also for IDs that don't exist, which then fail
 		}
 		if s.Canary.Service == svc && s.Canary.Users != "" {
 			a := action(svc)
@@ -233,12 +241,20 @@ func httpFilter(name string, config proto.Message) *hcm.HttpFilter {
 }
 
 func serviceCluster(name string, s mesh.Settings) *cluster.Cluster {
+	eds := adsSource()
+	// When clusters change twice in quick succession, the endpoints sent again for them can
+	// arrive too early (see setVersions). Envoy then uses those it already has, but only
+	// after this time, which is 15s by default.
+	eds.InitialFetchTimeout = durationpb.New(time.Second)
 	c := &cluster.Cluster{
 		Name:                 name,
 		ConnectTimeout:       durationpb.New(time.Second),
 		ClusterDiscoveryType: &cluster.Cluster_Type{Type: cluster.Cluster_EDS},
-		EdsClusterConfig:     &cluster.Cluster_EdsClusterConfig{EdsConfig: adsSource()},
-		LoadBalancingPolicy:  loadBalancingPolicy(s.LoadBalancing),
+		EdsClusterConfig:     &cluster.Cluster_EdsClusterConfig{EdsConfig: eds},
+		LoadBalancingPolicy:  chosenInstanceOr(loadBalancingPolicy(s.LoadBalancing)),
+		// Otherwise a chosen instance would still get requests after its ejection: it is the
+		// only one that can be used, and Envoy ignores health when too few are healthy.
+		CommonLbConfig: &cluster.Cluster_CommonLbConfig{HealthyPanicThreshold: &typev3.Percent{Value: 0}},
 		CircuitBreakers: &cluster.CircuitBreakers{Thresholds: []*cluster.CircuitBreakers_Thresholds{{
 			MaxRequests: wrapperspb.UInt32(s.Limits.Requests),
 			MaxRetries:  wrapperspb.UInt32(s.Limits.Retries),
@@ -256,6 +272,28 @@ func serviceCluster(name string, s mesh.Settings) *cluster.Cluster {
 		}
 	}
 	return c
+}
+
+// chosenInstanceOr applies the policy to all endpoints, unless the request's metadata
+// chooses an instance. See dtab.go.
+func chosenInstanceOr(policy *cluster.LoadBalancingPolicy) *cluster.LoadBalancingPolicy {
+	return onePolicy("subset", &subset.Subset{
+		FallbackPolicy: subset.Subset_ANY_ENDPOINT,
+		SubsetSelectors: []*subset.Subset_LbSubsetSelector{{
+			Keys:           []string{instanceLabel},
+			FallbackPolicy: subset.Subset_LbSubsetSelector_NO_FALLBACK,
+		}},
+		LocalityWeightAware: true, // or the weights for the local share are ignored
+		SubsetLbPolicy:      policy,
+	})
+}
+
+func onePolicy(name string, config proto.Message) *cluster.LoadBalancingPolicy {
+	return &cluster.LoadBalancingPolicy{Policies: []*cluster.LoadBalancingPolicy_Policy{{
+		TypedExtensionConfig: &core.TypedExtensionConfig{
+			Name: "envoy.load_balancing_policies." + name, TypedConfig: mustAny(config),
+		},
+	}}}
 }
 
 func loadBalancingPolicy(lb mesh.LoadBalancing) *cluster.LoadBalancingPolicy {
@@ -290,11 +328,7 @@ func loadBalancingPolicy(lb mesh.LoadBalancing) *cluster.LoadBalancingPolicy {
 	default:
 		name, config = "round_robin", &roundrobin.RoundRobin{LocalityLbConfig: locality, SlowStartConfig: slowStart}
 	}
-	return &cluster.LoadBalancingPolicy{Policies: []*cluster.LoadBalancingPolicy_Policy{{
-		TypedExtensionConfig: &core.TypedExtensionConfig{
-			Name: "envoy.load_balancing_policies." + name, TypedConfig: mustAny(config),
-		},
-	}}}
+	return onePolicy(name, config)
 }
 
 // usesWeights reports whether the local share is set by weights. A share of 100 is
@@ -324,7 +358,11 @@ func serviceEndpoints(service, version string, instances []mesh.Instance, caller
 		group := &endpoint.LocalityLbEndpoints{Locality: &core.Locality{Region: dc}}
 		for _, i := range instances {
 			if i.Service == service && i.Version == version && i.DC == dc && i.Status == mesh.Ready {
-				group.LbEndpoints = append(group.LbEndpoints, lbEndpoint(i.IP, mesh.InboundPort))
+				e := lbEndpoint(i.IP, mesh.InboundPort)
+				e.Metadata = &core.Metadata{FilterMetadata: map[string]*structpb.Struct{
+					lbMetadata: {Fields: map[string]*structpb.Value{instanceLabel: structpb.NewStringValue(i.ID)}},
+				}}
+				group.LbEndpoints = append(group.LbEndpoints, e)
 			}
 		}
 		if usesWeights(localPercent) {

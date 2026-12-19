@@ -5,14 +5,14 @@ import { ms } from './format'
 /** What an app answers: who it is, and what the next app answered. */
 interface Hop {
   instance: string
-  version: string
   upstream?: Hop
   error?: string
 }
 
 /** Sends a single request, which can choose its instances. */
 export function RequestPanel({ mesh }: { mesh: Mesh }) {
-  const [dtab, setDtab] = useState('')
+  const [edited, setEdited] = useState<string | null>(null)
+  const dtab = edited ?? example(mesh)
   const [entry, setEntry] = useState('')
   const [answer, setAnswer] = useState<Answer | null>(null)
   const [error, setError] = useState('')
@@ -55,7 +55,7 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
             spellCheck={false}
             placeholder="/s/orders => /i/orders-east-1; /s/inventory => /i/inventory-west-1"
             value={dtab}
-            onChange={(e) => setDtab(e.target.value)}
+            onChange={(e) => setEdited(e.target.value)}
           />
         </label>
         <button type="submit" className="primary" disabled={sending}>
@@ -64,7 +64,7 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
       </form>
       <p className="hint">
         Each rule sends calls to a service to one instance, of any version. If that instance is missing, not ready or
-        ejected, the request fails. Such calls are not retried.
+        ejected, the request fails. Retries stay at that instance.
       </p>
       <div aria-live="polite">
         {error && <p className="alert">▲ {error}</p>}
@@ -72,6 +72,15 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
       </div>
     </section>
   )
+}
+
+/** Chooses the first ready instance of each service that gets calls from another one. */
+function example(mesh: Mesh) {
+  return mesh.services
+    .slice(1)
+    .flatMap((s) => mesh.instances.find((i) => i.service === s && i.status === 'ready') ?? [])
+    .map((i) => `/s/${i.service} => /i/${i.id}`)
+    .join('; ')
 }
 
 function Outcome({ answer }: { answer: Answer }) {
@@ -92,7 +101,6 @@ function Outcome({ answer }: { answer: Answer }) {
           <span key={h.instance}>
             {n > 0 && ' → '}
             {h.instance}
-            {h.version !== 'v1' && ` ${h.version}`}
           </span>
         ))}
       </p>

@@ -192,11 +192,6 @@ function Node(props: { instance: Instance; ejected: boolean; at: Point; selected
     >
       <text className="node-name" x={14} y={27}>
         {instance.id}
-        {instance.version !== 'v1' && (
-          <tspan className="node-version" dx={6}>
-            {instance.version}
-          </tspan>
-        )}
       </text>
       {note && (
         <text className="node-note" x={NODE.width - 14} y={27} textAnchor="end">

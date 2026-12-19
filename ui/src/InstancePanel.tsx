@@ -11,9 +11,7 @@ export function InstancePanel(props: { instance: Instance; edges: Edge[]; onUpda
     .sort((a, b) => a.target.localeCompare(b.target))
   return (
     <section>
-      <h2>
-        {instance.id} <span className="unit">{instance.version}</span>
-      </h2>
+      <h2>{instance.id}</h2>
       <p>
         <a href={`#/xds/${instance.id}`}>xDS updates</a> · <a href={`#/config/${instance.id}`}>Config dump</a>
       </p>

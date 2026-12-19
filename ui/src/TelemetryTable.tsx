@@ -45,7 +45,6 @@ export function TelemetryTable(props: {
                   <button type="button" className="link" onClick={() => props.onSelect(i.id)}>
                     {i.id}
                   </button>
-                  {i.version !== 'v1' && ` ${i.version}`}
                 </td>
                 {t ? (
                   <>

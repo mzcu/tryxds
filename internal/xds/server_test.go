@@ -39,21 +39,21 @@ func TestOnlyChangedConfigurationGetsNewVersion(t *testing.T) {
 
 	st.Instances = append(slices.Clone(st.Instances), mesh.Instance{ID: "orders-west-2", Service: "orders", Version: "v1", DC: "west", IP: "10.0.0.3", Status: mesh.Ready})
 	s.Publish(st)
-	check("new instance, which can also be chosen by header", "CDS1 EDS2 LDS1 RDS2", "CDS1 EDS2 LDS1 RDS3")
+	check("new instance needs only endpoints", "CDS1 EDS2 LDS1 RDS1", "CDS1 EDS2 LDS1 RDS2")
 
 	st.Settings.LoadBalancing.Algorithm = mesh.LeastRequestFullScan
 	s.Publish(st)
-	check("load balancing, which also needs endpoints", "CDS2 EDS3 LDS1 RDS2", "CDS2 EDS3 LDS1 RDS3")
+	check("load balancing, which also needs endpoints", "CDS2 EDS3 LDS1 RDS1", "CDS2 EDS3 LDS1 RDS2")
 
 	st.Settings.LoadBalancing.LocalPercent = 60
 	s.Publish(st)
 	st.Settings.LoadBalancing.LocalPercent = 70
 	s.Publish(st)
-	check("another local share needs no new clusters", "CDS3 EDS5 LDS1 RDS2", "CDS3 EDS5 LDS1 RDS3")
+	check("another local share needs no new clusters", "CDS3 EDS5 LDS1 RDS1", "CDS3 EDS5 LDS1 RDS2")
 
 	st.Settings.Canary = mesh.Canary{Service: "orders", Percent: 5}
 	s.Publish(st)
-	check("canary needs only routes", "CDS3 EDS5 LDS1 RDS3", "CDS3 EDS5 LDS1 RDS4")
+	check("canary needs only routes", "CDS3 EDS5 LDS1 RDS2", "CDS3 EDS5 LDS1 RDS3")
 
 	st.Instances = st.Instances[:1]
 	s.Publish(st)
@@ -67,7 +67,7 @@ func routeResponse(nonce, version string, deadlineMs uint32) *discovery.Discover
 		TypeUrl: resource.RouteType, Nonce: nonce, VersionInfo: version,
 		Resources: []*anypb.Any{
 			mustAny(inboundRoutes(0, mesh.Faults{})),
-			mustAny(outboundRoutes(mesh.Settings{DeadlineMs: deadlineMs}, nil)),
+			mustAny(outboundRoutes(mesh.Settings{DeadlineMs: deadlineMs})),
 		},
 	}
 }

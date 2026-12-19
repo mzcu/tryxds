@@ -2,10 +2,11 @@ package xds
 
 import (
 	"regexp"
+	"strings"
 	"testing"
 
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
-	lua "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/lua/v3"
+	toMetadata "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_to_metadata/v3"
 
 	"tryxds/internal/mesh"
 )
@@ -33,29 +34,26 @@ func first(t *testing.T, routes []*route.Route, dtab string) *route.Route {
 
 func TestDtabRoutes(t *testing.T) {
 	st := testState()
-	st.Instances = append(st.Instances,
-		mesh.Instance{ID: "orders-east-10", Service: "orders", Version: "v2", DC: "east", IP: "10.0.0.10", Status: mesh.Ready},
-		mesh.Instance{ID: "orders-east-3", Service: "orders", Version: "v1", DC: "east", IP: "10.0.0.11", Status: mesh.Stopping})
 	st.Settings.Retries = mesh.Retries{Service: "orders", PerTryTimeoutMs: 100, Max: 1}
 	st.Settings.Canary = mesh.Canary{Service: "orders", Percent: 100, Users: "ann"}
 	orders := routes(t, snapshot(t, st, 0), outbound).VirtualHosts[1].Routes
 
 	for dtab, want := range map[string]struct {
-		status        uint32 // answered by the sidecar
-		cluster, host string
+		status            uint32 // answered by the sidecar
+		cluster, instance string
 	}{
-		"/s/orders => /i/orders-east-1":                                     {0, "orders-v1", "10.0.0.1:15006"},
-		"/s/orders=>/i/orders-east-10;":                                     {0, "orders-v2", "10.0.0.10:15006"},
-		"/s/inventory => /i/inventory-east-1 ; /s/orders=>/i/orders-west-1": {0, "orders-v1", "10.0.0.2:15006"},
-		"/s/orders => /i/orders-west-1; /s/inventory => /i/nope":            {0, "orders-v1", "10.0.0.2:15006"},
-		"/s/orders => /i/orders-east-3":                                     {status: 503}, // stopping
-		"/s/orders => /i/orders-east":                                       {status: 503},
-		"/s/orders => /i/inventory-east-1":                                  {status: 503}, // another service's
-		"/s/orders => /i/orders-east-1; /s/orders => /i/orders-west-1":      {status: 400},
-		"/s/order => /i/orders-east-1":                                      {status: 400},
-		"/s/frontend => /i/frontend-east-1":                                 {status: 400},
-		"orders-east-1":                                                     {status: 400},
-		"/s/orders => /i/orders-east-1, /s/inventory => /i/x":               {status: 400},
+		"/s/orders => /i/orders-east-1":                                     {0, "orders-v1", "orders-east-1"},
+		"/s/orders=>/i/orders-v2-east-10;":                                  {0, "orders-v2", "orders-v2-east-10"},
+		"/s/inventory => /i/inventory-east-1 ; /s/orders=>/i/orders-west-1": {0, "orders-v1", "orders-west-1"},
+		"/s/orders => /i/orders-v2-west-1 ; /s/inventory => /i/nope":        {0, "orders-v2", "orders-v2-west-1"},
+		// No endpoint has this label in this cluster, so the load balancer finds none.
+		"/s/orders => /i/orders-v3":                                    {0, "orders-v1", "orders-v3"},
+		"/s/orders => /i/inventory-east-1":                             {0, "orders-v1", "inventory-east-1"},
+		"/s/orders => /i/orders-east-1; /s/orders => /i/orders-west-1": {status: 400},
+		"/s/order => /i/orders-east-1":                                 {status: 400},
+		"/s/frontend => /i/frontend-east-1":                            {status: 400},
+		"orders-east-1":                                                {status: 400},
+		"/s/orders => /i/orders-east-1, /s/inventory => /i/x":          {status: 400},
 	} {
 		r := first(t, orders, dtab)
 		if got := r.GetDirectResponse().GetStatus(); got != want.status {
@@ -64,13 +62,15 @@ func TestDtabRoutes(t *testing.T) {
 		if want.status != 0 {
 			continue
 		}
-		var c lua.LuaPerRoute
-		if err := r.TypedPerFilterConfig[dtabFilter].UnmarshalTo(&c); err != nil {
+		var c toMetadata.Config
+		if err := r.TypedPerFilterConfig[toMetadataFilter].UnmarshalTo(&c); err != nil {
 			t.Fatal(err)
 		}
-		a := r.GetRoute()
-		if a.GetCluster() != want.cluster || c.FilterContext.AsMap()["host"] != want.host || a.RetryPolicy != nil {
-			t.Errorf("%q: %v, host %v", dtab, a, c.FilterContext)
+		rewrite := c.RequestRules[0].OnHeaderPresent.RegexValueRewrite
+		to := strings.ReplaceAll(rewrite.Substitution, `\`, "$")
+		instance := regexp.MustCompile(rewrite.Pattern.Regex).ReplaceAllString(dtab, to)
+		if a := r.GetRoute(); a.GetCluster() != want.cluster || instance != want.instance || a.RetryPolicy == nil {
+			t.Errorf("%q: instance %q, %v", dtab, instance, a)
 		}
 	}
 

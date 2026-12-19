@@ -36,6 +36,15 @@ const (
 	V2 = "v2"
 )
 
+// IDPrefix is what the IDs of all instances of a version start with. Routes tell the
+// versions apart by it, see DtabHeader.
+func IDPrefix(service, version string) string {
+	if version == V1 {
+		return service + "-"
+	}
+	return service + "-" + version + "-"
+}
+
 var Datacenters = []string{"east", "west"}
 
 // replicas is the number of instances of each service in each datacenter.

@@ -453,10 +453,6 @@ g:hover > .edge {
   font-weight: 600;
 }
 
-.node .node-version {
-  fill: light-dark(#6a4ce2, #9887ef);
-}
-
 .node .node-stats,
 .node .node-note {
   fill: var(--text-2);

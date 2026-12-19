@@ -2,15 +2,13 @@ package xds
 
 import (
 	"fmt"
-	"regexp"
 	"strings"
 
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
-	lua "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/lua/v3"
+	toMetadata "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_to_metadata/v3"
 	matcher "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	"google.golang.org/protobuf/types/known/anypb"
-	"google.golang.org/protobuf/types/known/structpb"
 
 	"tryxds/internal/mesh"
 )
@@ -19,18 +17,13 @@ import (
 //
 //	dtab-local: /s/orders => /i/orders-east-1; /s/inventory => /i/inventory-west-1
 //
-// Routes match the rule and name the instance's address. The Lua filter then makes it
-// the only host that the router may use. Without that host the request fails.
+// Endpoints are labelled with their instance's ID. The route for such requests makes a
+// filter copy the ID from the header to the request's metadata, and the load balancer
+// then considers only endpoints with that label. Without one the request fails.
 const (
-	dtabFilter = "envoy.filters.http.lua"
-	dtabScript = `
-function envoy_on_request(handle)
-  local host = handle:filterContext():get("host")
-  if host ~= nil then
-    handle:setUpstreamOverrideHost(host, true)
-  end
-end
-`
+	toMetadataFilter = "envoy.filters.http.header_to_metadata"
+	lbMetadata       = "envoy.lb" // where load balancers look for labels
+	instanceLabel    = "instance"
 )
 
 // dtabErrors are the routes that answer requests with an unusable header.
@@ -38,7 +31,7 @@ func dtabErrors() []*route.Route {
 	// The first service is left out: nothing in the mesh calls it.
 	names := mesh.Services[1:]
 	rule := `\s*/s/(` + strings.Join(names, "|") + `)\s*=>\s*/i/[\w-]+\s*`
-	valid := dtabMatch(`\s*|` + rule + `(;` + rule + `)*;?\s*`)
+	valid := matchHeader(mesh.DtabHeader, `\s*|`+rule+`(;`+rule+`)*;?\s*`)
 	valid.Headers[0].InvertMatch = true // a missing header does not match either way
 	var twice []string
 	for _, n := range names {
@@ -47,47 +40,34 @@ func dtabErrors() []*route.Route {
 	return []*route.Route{
 		respond(valid, 400, fmt.Sprintf(`%s must look like "/s/orders => /i/orders-east-1", with ";" between rules, for these services: %s`,
 			mesh.DtabHeader, strings.Join(names, ", "))),
-		respond(dtabMatch(strings.Join(twice, "|")), 400, mesh.DtabHeader+" has two rules for one service"),
+		respond(matchHeader(mesh.DtabHeader, strings.Join(twice, "|")), 400, mesh.DtabHeader+" has two rules for one service"),
 	}
 }
 
-// dtabRoutes send requests to the instance of a service that the header chooses, and
-// fail them if there is no such instance. They come before the canary's routes, so the
-// instance can be of any version.
-func dtabRoutes(service string, instances []mesh.Instance, deadlineMs uint32) []*route.Route {
-	const before, after = `(.*;)?\s*`, `\s*(;.*)?`
-	var routes []*route.Route
-	for _, i := range instances {
-		if i.Service != service || i.Status != mesh.Ready {
-			continue
-		}
-		host, err := structpb.NewStruct(map[string]any{"host": fmt.Sprintf("%s:%d", i.IP, mesh.InboundPort)})
-		if err != nil {
-			panic(err) // only for invalid UTF-8
-		}
-		routes = append(routes, &route.Route{
-			Match: dtabMatch(before + `/s/` + service + `\s*=>\s*/i/` + regexp.QuoteMeta(i.ID) + after),
-			Action: &route.Route_Route{Route: &route.RouteAction{
-				ClusterSpecifier: &route.RouteAction_Cluster{Cluster: clusterName(service, i.Version)},
-				Timeout:          millis(deadlineMs),
-				// No retries: Envoy would send them to any instance.
+// dtabRoute is for requests that choose an instance of the service by an ID that starts
+// with idPrefix. It has to come before routes for other requests.
+func dtabRoute(service, idPrefix string, action *route.RouteAction) *route.Route {
+	rule := `(.*;)?\s*/s/` + service + `\s*=>\s*/i/`
+	return &route.Route{
+		Match:  matchHeader(mesh.DtabHeader, rule+idPrefix+`.*`),
+		Action: &route.Route_Route{Route: action},
+		TypedPerFilterConfig: map[string]*anypb.Any{toMetadataFilter: mustAny(&toMetadata.Config{
+			RequestRules: []*toMetadata.Config_Rule{{
+				Header: mesh.DtabHeader,
+				OnHeaderPresent: &toMetadata.Config_KeyValuePair{
+					MetadataNamespace: lbMetadata,
+					Key:               instanceLabel,
+					RegexValueRewrite: &matcher.RegexMatchAndSubstitute{
+						Pattern:      &matcher.RegexMatcher{Regex: rule + `([\w-]+).*`},
+						Substitution: `\2`,
+					},
+				},
 			}},
-			TypedPerFilterConfig: map[string]*anypb.Any{dtabFilter: mustAny(&lua.LuaPerRoute{FilterContext: host})},
-		})
+		})},
 	}
-	return append(routes, respond(dtabMatch(before+`/s/`+service+`\s*=>.*`), 503,
-		fmt.Sprintf("the %s instance chosen by %s is not available", service, mesh.DtabHeader)))
 }
 
-func dtabLua() *lua.Lua {
-	return &lua.Lua{DefaultSourceCode: inlineString(dtabScript)}
-}
-
-// dtabMatch matches requests whose whole header value matches the regex.
-func dtabMatch(regex string) *route.RouteMatch {
-	return matchHeader(mesh.DtabHeader, regex)
-}
-
+// matchHeader matches requests whose whole header value matches the regex.
 func matchHeader(name, regex string) *route.RouteMatch {
 	m := matchAll()
 	m.Headers = []*route.HeaderMatcher{{
@@ -101,11 +81,10 @@ func matchHeader(name, regex string) *route.RouteMatch {
 
 func respond(match *route.RouteMatch, status uint32, body string) *route.Route {
 	return &route.Route{
-		Match:  match,
-		Action: &route.Route_DirectResponse{DirectResponse: &route.DirectResponseAction{Status: status, Body: inlineString(body)}},
+		Match: match,
+		Action: &route.Route_DirectResponse{DirectResponse: &route.DirectResponseAction{
+			Status: status,
+			Body:   &core.DataSource{Specifier: &core.DataSource_InlineString{InlineString: body}},
+		}},
 	}
-}
-
-func inlineString(s string) *core.DataSource {
-	return &core.DataSource{Specifier: &core.DataSource_InlineString{InlineString: s}}
 }

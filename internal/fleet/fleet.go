@@ -99,7 +99,7 @@ func (m *Manager) reserve(service, dc, version string) (mesh.Instance, error) {
 	m.count++
 	m.work.Add(1)
 	// Numbers are not used again, so that an ID always means the same instance.
-	name := service + "-" + dc
+	name := mesh.IDPrefix(service, version) + dc
 	m.numbers[name]++
 	return mesh.Instance{
 		ID: fmt.Sprintf("%s-%d", name, m.numbers[name]), Service: service, DC: dc, Version: version, Status: mesh.Starting,
