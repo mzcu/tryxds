@@ -23,8 +23,8 @@ export function XdsPage({ instances, selectedId }: { instances: Instance[]; sele
     <main className="wide-aside">
       <div className="stage">
         <SidecarTable xds={xds} instances={instances} selectedId={selectedId} onOpen={setOpenId} />
-        <section>
-          <div className="filters">
+        <section className="panel fill">
+          <div className="panel-head">
             <h2>Updates sent</h2>
             <label>
               Sidecar{' '}
@@ -54,15 +54,18 @@ export function XdsPage({ instances, selectedId }: { instances: Instance[]; sele
                 ))}
               </select>
             </label>
+            <span className="hint end">
+              {updates.length} {updates.length === 1 ? 'update' : 'updates'}, newest first
+            </span>
           </div>
           <UpdateTable updates={updates} openId={openId} onOpen={setOpenId} />
         </section>
       </div>
       <aside>
         {open ? (
-          <UpdateDetail key={open.id} update={open} />
+          <UpdateDetail key={open.id} update={open} onClose={() => setOpenId(null)} />
         ) : (
-          <p className="hint">Select an update to see what it changed.</p>
+          <p className="hint empty">Select an update to see what it changed.</p>
         )}
       </aside>
     </main>
@@ -72,62 +75,71 @@ export function XdsPage({ instances, selectedId }: { instances: Instance[]; sele
 function SidecarTable(props: { xds: Xds; instances: Instance[]; selectedId: string; onOpen: (id: number) => void }) {
   const { xds } = props
   return (
-    <section className="scroll">
-      <h2>Version in use by each sidecar</h2>
-      <table className="left">
-        <thead>
-          <tr>
-            <th>Sidecar</th>
-            <th>Connection</th>
-            {xds.types.map((t) => (
-              <th key={t}>
-                {t} {CONTENTS[t]}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {props.instances.map((i) => {
-            const sidecar = xds.sidecars[i.id]
-            return (
-              <tr key={i.id} className={i.id === props.selectedId ? 'selected' : ''}>
-                <td>
-                  <a href={i.id === props.selectedId ? '#/xds' : `#/xds/${i.id}`}>{i.id}</a>
-                </td>
-                <td>{sidecar?.connected ? 'connected' : '▲ not connected'}</td>
-                {xds.types.map((t) => {
-                  const state = sidecar?.types[t]
-                  if (!state) return <td key={t}>–</td>
-                  const { latest, acceptedVersion } = state
-                  return (
-                    <td key={t}>
-                      <button
-                        type="button"
-                        className="link"
-                        title={`Last update sent ${time(latest.sentAt)}`}
-                        onClick={() => props.onOpen(latest.id)}
-                      >
-                        {acceptedVersion ? `v${acceptedVersion}` : 'none'}
-                      </button>
-                      {latest.status === 'rejected' && <strong> ▲ v{latest.version} rejected</strong>}
-                      {latest.status === 'waiting' && ` … v${latest.version} sent`}
-                    </td>
-                  )
-                })}
-              </tr>
-            )
-          })}
-        </tbody>
-      </table>
+    <section className="panel">
+      <div className="panel-head">
+        <h2>Version in use by each sidecar</h2>
+      </div>
+      <div className="scroll">
+        <table className="left">
+          <thead>
+            <tr>
+              <th>Sidecar</th>
+              <th>Connection</th>
+              {xds.types.map((t) => (
+                <th key={t}>
+                  {t} {CONTENTS[t]}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {props.instances.map((i) => {
+              const sidecar = xds.sidecars[i.id]
+              return (
+                <tr key={i.id} className={i.id === props.selectedId ? 'selected' : ''}>
+                  <td>
+                    <a className="mono" href={i.id === props.selectedId ? '#/xds' : `#/xds/${i.id}`}>
+                      {i.id}
+                    </a>
+                  </td>
+                  <td>
+                    <span className={`dot ${sidecar?.connected ? '' : 'bad'}`} />
+                    {sidecar?.connected ? 'connected' : <span className="bad-value">▲ not connected</span>}
+                  </td>
+                  {xds.types.map((t) => {
+                    const state = sidecar?.types[t]
+                    if (!state) return <td key={t}>–</td>
+                    const { latest, acceptedVersion } = state
+                    return (
+                      <td key={t}>
+                        <button
+                          type="button"
+                          className="link"
+                          title={`Last update sent ${time(latest.sentAt)}`}
+                          onClick={() => props.onOpen(latest.id)}
+                        >
+                          {acceptedVersion ? `v${acceptedVersion}` : 'none'}
+                        </button>
+                        {latest.status === 'rejected' && <span className="bad-value"> ▲ v{latest.version} rejected</span>}
+                        {latest.status === 'waiting' && ` … v${latest.version} sent`}
+                      </td>
+                    )
+                  })}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
     </section>
   )
 }
 
 function UpdateTable(props: { updates: Update[]; openId: number | null; onOpen: (id: number) => void }) {
-  if (props.updates.length === 0) return <p className="hint">No updates match.</p>
+  if (props.updates.length === 0) return <p className="hint empty">No updates match.</p>
   return (
-    <div className="scroll tall">
-      <table className="left">
+    <div className="scroll">
+      <table className="left sticky-head">
         <thead>
           <tr>
             <th>Sent</th>
@@ -140,19 +152,26 @@ function UpdateTable(props: { updates: Update[]; openId: number | null; onOpen: 
         </thead>
         <tbody>
           {props.updates.map((u) => (
-            <tr key={u.id} className={u.id === props.openId ? 'selected' : ''}>
+            // A click on the time, also by keyboard, arrives here as well.
+            <tr
+              key={u.id}
+              className={`clickable ${u.id === props.openId ? 'selected' : ''}`}
+              onClick={() => props.onOpen(u.id)}
+            >
               <td>
-                <button type="button" className="link" onClick={() => props.onOpen(u.id)}>
+                <button type="button" className="link">
                   {time(u.sentAt)}
                 </button>
               </td>
-              <td>{u.sidecar}</td>
-              <td>{u.type}</td>
+              <td className="mono">{u.sidecar}</td>
+              <td>
+                <span className="tag">{u.type}</span>
+              </td>
               <td>v{u.version}</td>
               <td>
                 <Answer update={u} />
               </td>
-              <td>{u.changed.join(', ') || 'nothing, sent again'}</td>
+              <td className={u.changed.length > 0 ? 'mono' : 'muted'}>{u.changed.join(', ') || 'nothing, sent again'}</td>
             </tr>
           ))}
         </tbody>
@@ -168,6 +187,6 @@ export function Answer({ update }: { update: Update }) {
     case 'accepted':
       return <>accepted in {update.answerMs.toFixed(1)} ms</>
     case 'rejected':
-      return <strong>▲ rejected</strong>
+      return <span className="bad-value">▲ rejected</span>
   }
 }

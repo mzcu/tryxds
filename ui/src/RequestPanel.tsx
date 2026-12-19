@@ -30,8 +30,7 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
     setSending(false)
   }
   return (
-    <section>
-      <h2>Send a request</h2>
+    <section className="panel panel-body">
       <form
         className="request"
         onSubmit={(e) => {
@@ -39,7 +38,8 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
           void send()
         }}
       >
-        <label className="field wide">
+        <h2>Send a request</h2>
+        <label>
           <span>Enter at</span>
           <select value={entry} onChange={(e) => setEntry(e.target.value)}>
             <option value="">Any {mesh.services[0]}</option>
@@ -48,10 +48,11 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
             ))}
           </select>
         </label>
-        <label className="field wide">
-          <span>dtab-local header</span>
+        <label>
+          <span className="mono">dtab-local:</span>
           <input
             type="text"
+            className="mono"
             spellCheck={false}
             placeholder="/s/orders => /i/orders-east-1; /s/inventory => /i/inventory-west-1"
             value={dtab}
@@ -62,14 +63,14 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
           Send
         </button>
       </form>
-      <p className="hint">
-        Each rule sends calls to a service to one instance, of any version. If that instance is missing, not ready or
-        ejected, the request fails. Retries stay at that instance.
-      </p>
       <div aria-live="polite">
         {error && <p className="alert">▲ {error}</p>}
         {answer && <Outcome answer={answer} />}
       </div>
+      <p className="hint">
+        Each rule sends calls to a service to one instance, of any version. If that instance is missing, not ready or
+        ejected, the request fails. Retries stay at that instance.
+      </p>
     </section>
   )
 }
@@ -91,7 +92,7 @@ function Outcome({ answer }: { answer: Answer }) {
   return (
     <>
       <p className="path">
-        <strong>
+        <strong className={answer.status === 200 ? '' : 'bad-value'}>
           {answer.status === 200 ? '' : '▲ '}
           {answer.status}
         </strong>{' '}
@@ -100,7 +101,7 @@ function Outcome({ answer }: { answer: Answer }) {
         {hops.map((h, n) => (
           <span key={h.instance}>
             {n > 0 && ' → '}
-            {h.instance}
+            <span className="tag">{h.instance}</span>
           </span>
         ))}
       </p>

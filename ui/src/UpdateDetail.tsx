@@ -4,7 +4,7 @@ import { diffLines } from './diff'
 import { time } from './format'
 import { Answer } from './XdsPage'
 
-export function UpdateDetail({ update }: { update: Update }) {
+export function UpdateDetail({ update, onClose }: { update: Update; onClose: () => void }) {
   const [resources, setResources] = useState<Resource[] | null>(null)
   const [error, setError] = useState('')
   useEffect(() => {
@@ -15,31 +15,46 @@ export function UpdateDetail({ update }: { update: Update }) {
   const unchanged = resources?.filter((r) => r.before === r.after) ?? []
   return (
     <section>
-      <h2>
-        {update.type} v{update.version} to {update.sidecar}
-      </h2>
-      <p className="hint">
-        Sent {time(update.sentAt)}, <Answer update={update} />. Compared with what the sidecar had before.
-      </p>
-      {update.error && <pre className="code">{update.error}</pre>}
-      {error && <p className="alert">▲ {error}</p>}
-      {changed.map((r) => (
-        <div key={r.name}>
-          <h3>
-            {r.name} <span className="unit">{r.before === '' ? 'added' : r.after === '' ? 'removed' : 'changed'}</span>
-          </h3>
-          {r.before && r.after ? <Diff before={r.before} after={r.after} /> : <pre className="code">{r.before || r.after}</pre>}
-        </div>
-      ))}
-      {unchanged.map((r) => (
-        <details key={r.name}>
-          <summary>
-            {r.name} <span className="unit">unchanged</span>
-          </summary>
-          <pre className="code">{r.after}</pre>
-        </details>
-      ))}
+      <div className="panel-head">
+        <h2>
+          {update.type} v{update.version} to <span className="mono">{update.sidecar}</span>
+        </h2>
+        <button type="button" className="quiet end" aria-label="Close" onClick={onClose}>
+          ✕
+        </button>
+      </div>
+      <div className="panel-body">
+        <p className="hint">
+          Sent {time(update.sentAt)}, <Answer update={update} />. Compared with what the sidecar had before.
+        </p>
+        {update.error && <Code text={update.error} />}
+        {error && <p className="alert">▲ {error}</p>}
+        {changed.map((r) => (
+          <div key={r.name}>
+            <h3>
+              <span className="mono">{r.name}</span> <span className="unit">{r.before === '' ? 'added' : r.after === '' ? 'removed' : 'changed'}</span>
+            </h3>
+            {r.before && r.after ? <Diff before={r.before} after={r.after} /> : <Code text={r.before || r.after} />}
+          </div>
+        ))}
+        {unchanged.map((r) => (
+          <details key={r.name} className="resource">
+            <summary>
+              <span className="mono">{r.name}</span> <span className="unit">unchanged</span>
+            </summary>
+            <Code text={r.after} />
+          </details>
+        ))}
+      </div>
     </section>
+  )
+}
+
+function Code({ text }: { text: string }) {
+  return (
+    <pre className="code">
+      <div>{text}</div>
+    </pre>
   )
 }
 

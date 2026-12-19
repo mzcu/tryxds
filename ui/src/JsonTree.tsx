@@ -6,7 +6,8 @@ export function JsonTree({ name, value, open }: { name: string; value: unknown; 
   if (value === null || typeof value !== 'object') {
     return (
       <div className="json-leaf">
-        <span className="json-key">{name}:</span> {JSON.stringify(value)}
+        <span className="json-key">{name}:</span>{' '}
+        <span className={typeof value === 'string' ? 'json-string' : 'json-literal'}>{JSON.stringify(value)}</span>
       </div>
     )
   }

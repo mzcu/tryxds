@@ -31,6 +31,7 @@ After every change to the code, the UI or the Docker files, once the checks pass
 Live view:
 
 - topology, and telemetry of sidecars and apps
+- a summary of the whole mesh with the last two minutes, which the browser keeps, so reloading the page clears it
 - the xDS updates sent to each sidecar, with its answer and a diff
 - each Envoy's config dump
 
@@ -67,7 +68,7 @@ Needs only Docker.
 - `internal/telemetry`: scrapes sidecars and apps, computes rates
 - `internal/traffic`: load generator, and single requests sent from the UI
 - `internal/api`: JSON API (routes are listed at `New`) and UI files
-- `ui`: React, TypeScript, Vite
+- `ui`: React, TypeScript, Vite. All styles are in `src/styles.css`, with the colours for light and dark at the top. The topology is laid out in pixels for the width it gets (constants at the top of `src/Topology.tsx`)
 
 ## How it works
 

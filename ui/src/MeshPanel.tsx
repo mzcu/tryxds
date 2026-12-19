@@ -33,13 +33,17 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
   const { loadBalancing: lb, retries, ejection, limits, canary } = value
   const hasV2 = mesh.instances.some((i) => i.service === canary.service && i.version === 'v2' && i.status === 'ready')
   return (
-    <section>
-      <h2>Whole mesh</h2>
+    <section className="panel mesh-panel">
+      <div className="panel-head">
+        <h2>Whole mesh</h2>
+      </div>
       <Form
         draft={draft}
+        applyLabel="Apply to mesh"
         actions={
           <button
             type="button"
+            className="quiet end"
             title="Default settings, and no faults at single instances"
             onClick={() => draft.run(resetSettings)}
           >
@@ -56,16 +60,16 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
         />
         <NumberField
           label="Request deadline"
+          note="0 = none"
           unit="ms"
           max={60000}
           value={value.deadlineMs}
           onChange={(deadlineMs) => edit({ deadlineMs })}
         />
-        <p className="hint">0 means no deadline.</p>
 
         <Section title="Load balancing" summary={lbSummary(lb)} open>
-          <label className="field wide">
-            <span>Choose an instance by</span>
+          <label className="field choice">
+            <span>Choose by</span>
             <select value={lb.algorithm} onChange={(e) => editIn('loadBalancing', 'algorithm')(e.target.value)}>
               {Object.entries(ALGORITHMS).map(([id, name]) => (
                 <option key={id} value={id}>
@@ -76,13 +80,14 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
           </label>
           <NumberField
             label="Stay in datacenter"
+            note="0 = any"
             unit="%"
             max={100}
             value={lb.localPercent}
             onChange={editIn('loadBalancing', 'localPercent')}
           />
           <p className="hint">
-            {lb.localPercent === 0 && '0 means no preference: all instances are treated alike.'}
+            {lb.localPercent === 0 && 'All instances are treated alike.'}
             {lb.localPercent === 100 && 'Others get calls only if no local instance is healthy.'}
             {lb.localPercent > 0 &&
               lb.localPercent < 100 &&
@@ -92,12 +97,13 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
             <>
               <NumberField
                 label="Warm up instances"
+                note="0 = off"
                 unit="s"
                 max={600}
                 value={lb.warmUpSeconds}
                 onChange={editIn('loadBalancing', 'warmUpSeconds')}
               />
-              <p className="hint">New instances start with few requests. 0 means no warm-up.</p>
+              <p className="hint">New instances start with few requests.</p>
             </>
           )}
         </Section>
@@ -106,7 +112,7 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
           title="Retries"
           summary={retries.service ? `${retries.max} to ${retries.service} after ${retries.perTryTimeoutMs} ms` : 'off'}
         >
-          <label className="field wide">
+          <label className="field choice">
             <span>Retry failed calls to</span>
             <select value={retries.service} onChange={(e) => editIn('retries', 'service')(e.target.value)}>
               <option value="">No service</option>
@@ -151,6 +157,7 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
         >
           <NumberField
             label="Failures in a row"
+            note="0 = off"
             max={1000}
             value={ejection.failures}
             onChange={editIn('ejection', 'failures')}
@@ -165,7 +172,7 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
           />
           <p className="hint">
             Each caller stops calling an instance that keeps failing or timing out, for longer each time, but never more
-            than half of a service's version. 0 failures turns this off.
+            than half of a service's version.
           </p>
           <p className="hint">
             ▲ An instance that only passes on failures of a service it calls looks just as bad, and can be ejected too.
@@ -190,7 +197,7 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
         </Section>
 
         <Section title="Canary" summary={canarySummary(canary)}>
-          <label className="field wide">
+          <label className="field choice">
             <span>Send calls to v2 of</span>
             <select value={canary.service} onChange={(e) => editIn('canary', 'service')(e.target.value)}>
               <option value="">No service</option>

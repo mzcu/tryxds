@@ -32,6 +32,7 @@ export function Form(props: {
   draft: { dirty: boolean; error: string; apply: () => void; reset: () => void }
   children: ReactNode
   actions?: ReactNode
+  applyLabel?: string
 }) {
   const { draft } = props
   return (
@@ -41,11 +42,13 @@ export function Form(props: {
         draft.apply()
       }}
     >
-      {props.children}
-      {draft.error && <p className="alert">▲ {draft.error}</p>}
+      <div className="form-fields">
+        {props.children}
+        {draft.error && <p className="alert">▲ {draft.error}</p>}
+      </div>
       <div className="actions">
         <button type="submit" className="primary" disabled={!draft.dirty}>
-          Apply
+          {props.applyLabel ?? 'Apply'}
         </button>
         <button type="button" disabled={!draft.dirty} onClick={draft.reset}>
           Discard
@@ -58,6 +61,7 @@ export function Form(props: {
 
 export function NumberField(props: {
   label: string
+  note?: string
   unit?: string
   min?: number
   max: number
@@ -66,16 +70,20 @@ export function NumberField(props: {
 }) {
   return (
     <label className="field">
-      <span>{props.label}</span>
-      <input
-        type="number"
-        required
-        min={props.min ?? 0}
-        max={props.max}
-        value={Number.isNaN(props.value) ? '' : props.value}
-        onChange={(e) => props.onChange(e.target.valueAsNumber)}
-      />
-      <span className="unit">{props.unit}</span>
+      <span>
+        {props.label} {props.note && <span className="note">{props.note}</span>}
+      </span>
+      <span className="number">
+        <input
+          type="number"
+          required
+          min={props.min ?? 0}
+          max={props.max}
+          value={Number.isNaN(props.value) ? '' : props.value}
+          onChange={(e) => props.onChange(e.target.valueAsNumber)}
+        />
+        {props.unit && <span className="unit">{props.unit}</span>}
+      </span>
     </label>
   )
 }
@@ -101,7 +109,10 @@ export function Section(props: { title: string; summary: string; open?: boolean;
       }}
     >
       <summary>
-        <strong>{props.title}</strong> <span className="unit">{props.summary}</span>
+        <strong>{props.title}</strong>
+        <span className="unit" title={props.summary}>
+          {props.summary}
+        </span>
       </summary>
       {props.children}
     </details>

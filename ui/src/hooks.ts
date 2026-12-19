@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 const POLL_MS = 2000
 
@@ -40,4 +40,19 @@ export function useRoute() {
   }, [])
   const [, page = '', instance = ''] = hash.split('/')
   return { page, instance }
+}
+
+/** The width of an element in pixels, 0 before it is known. */
+export function useWidth<E extends Element>() {
+  const ref = useRef<E>(null)
+  const [width, setWidth] = useState(0)
+  useLayoutEffect(() => {
+    const element = ref.current!
+    const measure = () => setWidth(element.clientWidth)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+  return { ref, width }
 }
