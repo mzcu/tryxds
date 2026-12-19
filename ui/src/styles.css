@@ -900,6 +900,12 @@ g:hover > .edge {
   overflow-wrap: anywhere;
 }
 
+/* An empty section, in line with the names of the others. */
+.panel-body > .json-leaf {
+  margin-left: 0;
+  border-left: 0;
+}
+
 .json-key {
   font-weight: 500;
 }

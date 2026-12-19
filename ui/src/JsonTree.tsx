@@ -1,8 +1,8 @@
 import { useState } from 'react'
 
-/** Collapsible JSON. Contents of a closed node are not rendered, as dumps are large. */
-export function JsonTree({ name, value, open }: { name: string; value: unknown; open: number }) {
-  const [isOpen, setIsOpen] = useState(open > 0)
+/** Collapsible JSON, closed at first. Contents of a closed node are not rendered, as dumps are large. */
+export function JsonTree({ name, value }: { name: string; value: unknown }) {
+  const [isOpen, setIsOpen] = useState(false)
   if (value === null || typeof value !== 'object') {
     return (
       <div className="json-leaf">
@@ -26,7 +26,7 @@ export function JsonTree({ name, value, open }: { name: string; value: unknown; 
       <summary>
         <span className="json-key">{name}</span> <span className="unit">{label}</span>
       </summary>
-      {isOpen && entries.map(([key, child]) => <JsonTree key={key} name={key} value={child} open={open - 1} />)}
+      {isOpen && entries.map(([key, child]) => <JsonTree key={key} name={key} value={child} />)}
     </details>
   )
 }

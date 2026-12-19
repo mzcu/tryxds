@@ -58,10 +58,7 @@ function Dump({ id }: { id: string }) {
         {error && <p className="alert">▲ {error}</p>}
         {dump?.content.configs.map(({ '@type': type, ...rest }) => {
           const title = type.split('.').at(-1)!.replace('ConfigDump', '')
-          return (
-            // The bootstrap is static, and mostly a list of Envoy's built-in extensions.
-            <JsonTree key={type} name={title} value={rest} open={title === 'Bootstrap' ? 0 : 3} />
-          )
+          return <JsonTree key={type} name={title} value={rest} />
         })}
       </div>
     </section>
