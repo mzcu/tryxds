@@ -1,0 +1,386 @@
+package xds
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	endpoint "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
+	listener "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
+	commonfault "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/fault/v3"
+	fault "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/fault/v3"
+	router "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
+	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	lbcommon "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/common/v3"
+	leastrequest "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/least_request/v3"
+	random "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/random/v3"
+	ringhash "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/ring_hash/v3"
+	roundrobin "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/round_robin/v3"
+	previoushosts "github.com/envoyproxy/go-control-plane/envoy/extensions/retry/host/previous_hosts/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/envoyproxy/go-control-plane/pkg/cache/types"
+	"github.com/envoyproxy/go-control-plane/pkg/cache/v3"
+	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+
+	"tryxds/internal/mesh"
+)
+
+const (
+	inbound     = "inbound"
+	outbound    = "outbound"
+	localApp    = "local_app"
+	faultFilter = "envoy.filters.http.fault"
+)
+
+// buildSnapshot returns the complete configuration of one sidecar, without versions.
+//
+// Everything that settings can change lives in the route configurations.
+// Envoy applies those to new requests on open connections, whereas a listener
+// change would leave open connections on the old settings until they drain.
+func buildSnapshot(st mesh.State, self mesh.Instance) (*cache.Snapshot, error) {
+	clusters := []types.Resource{staticCluster(localApp, "127.0.0.1", mesh.AppPort)}
+	var endpoints []types.Resource
+	for _, svc := range mesh.Services {
+		for _, version := range mesh.Versions(svc) {
+			clusters = append(clusters, serviceCluster(clusterName(svc, version), st.Settings))
+			endpoints = append(endpoints, serviceEndpoints(svc, version, st.Instances, self.DC, st.Settings.LoadBalancing.LocalPercent))
+		}
+	}
+	snap, err := cache.NewSnapshot("", map[resource.Type][]types.Resource{
+		resource.ClusterType:  clusters,
+		resource.EndpointType: endpoints,
+		resource.ListenerType: {
+			httpListener(inbound, "0.0.0.0", mesh.InboundPort, httpFilter(faultFilter, &fault.HTTPFault{})),
+			httpListener(outbound, "127.0.0.1", mesh.OutboundPort, httpFilter(dtabFilter, dtabLua())),
+		},
+		resource.RouteType: {
+			inboundRoutes(st.Settings.DeadlineMs, st.FaultsFor(self.ID)),
+			outboundRoutes(st.Settings, st.Instances),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snap, snap.Consistent()
+}
+
+// inboundRoutes sends everything to the local app. The deadline is a stream
+// duration limit, which unlike a route timeout also counts injected delay.
+func inboundRoutes(deadlineMs uint32, f mesh.Faults) *route.RouteConfiguration {
+	return &route.RouteConfiguration{
+		Name: inbound,
+		VirtualHosts: []*route.VirtualHost{{
+			Name:    inbound,
+			Domains: []string{"*"},
+			Routes: []*route.Route{{
+				Match: matchAll(),
+				Action: &route.Route_Route{Route: &route.RouteAction{
+					ClusterSpecifier: &route.RouteAction_Cluster{Cluster: localApp},
+					Timeout:          millis(0), // replace Envoy's 15s default
+					MaxStreamDuration: &route.RouteAction_MaxStreamDuration{
+						MaxStreamDuration: millis(deadlineMs),
+					},
+				}},
+				TypedPerFilterConfig: map[string]*anypb.Any{faultFilter: mustAny(httpFault(f))},
+			}},
+		}},
+	}
+}
+
+// outboundRoutes picks the destination service by Host header, and then its version.
+func outboundRoutes(s mesh.Settings, instances []mesh.Instance) *route.RouteConfiguration {
+	rc := &route.RouteConfiguration{Name: outbound}
+	var hash []*route.RouteAction_HashPolicy
+	if s.LoadBalancing.Algorithm == mesh.RingHash {
+		hash = []*route.RouteAction_HashPolicy{{PolicySpecifier: &route.RouteAction_HashPolicy_Header_{
+			Header: &route.RouteAction_HashPolicy_Header{HeaderName: mesh.UserHeader},
+		}}}
+	}
+	action := func(svc string) *route.RouteAction {
+		return &route.RouteAction{
+			Timeout:     millis(s.DeadlineMs), // for all attempts together; 0 disables
+			RetryPolicy: retryPolicy(svc, s.Retries),
+			HashPolicy:  hash,
+		}
+	}
+	for _, svc := range mesh.Services {
+		routes := dtabErrors() // the first match counts
+		if svc != mesh.Services[0] {
+			routes = append(routes, dtabRoutes(svc, instances, s.DeadlineMs)...)
+		}
+		if s.Canary.Service == svc && s.Canary.Users != "" {
+			a := action(svc)
+			a.ClusterSpecifier = &route.RouteAction_Cluster{Cluster: clusterName(svc, mesh.V2)}
+			routes = append(routes, &route.Route{Match: canaryUsers(s.Canary.Users), Action: &route.Route_Route{Route: a}})
+		}
+		a := action(svc)
+		sendTo(a, svc, s.Canary)
+		routes = append(routes, &route.Route{Match: matchAll(), Action: &route.Route_Route{Route: a}})
+		rc.VirtualHosts = append(rc.VirtualHosts, &route.VirtualHost{
+			Name:    svc,
+			Domains: []string{svc},
+			Routes:  routes,
+		})
+	}
+	return rc
+}
+
+// canaryUsers matches requests of the users that always get V2.
+func canaryUsers(users string) *route.RouteMatch {
+	return matchHeader(mesh.UserHeader, strings.ReplaceAll(users, ",", "|"))
+}
+
+// sendTo makes a route use the canary settings for a service that has them.
+func sendTo(action *route.RouteAction, service string, c mesh.Canary) {
+	v1, v2 := clusterName(service, mesh.V1), clusterName(service, mesh.V2)
+	switch {
+	case c.Service != service:
+		action.ClusterSpecifier = &route.RouteAction_Cluster{Cluster: v1}
+	case c.Mirror:
+		action.ClusterSpecifier = &route.RouteAction_Cluster{Cluster: v1}
+		action.RequestMirrorPolicies = []*route.RouteAction_RequestMirrorPolicy{{
+			Cluster:         v2,
+			RuntimeFraction: &core.RuntimeFractionalPercent{DefaultValue: percent(c.Percent)},
+		}}
+	default:
+		// Both are listed even at 0 and 100, so that a step changes only the weights.
+		action.ClusterSpecifier = &route.RouteAction_WeightedClusters{WeightedClusters: &route.WeightedCluster{
+			Clusters: []*route.WeightedCluster_ClusterWeight{
+				{Name: v1, Weight: wrapperspb.UInt32(100 - c.Percent)},
+				{Name: v2, Weight: wrapperspb.UInt32(c.Percent)},
+			},
+		}}
+		if c.SwitchOnRetry && action.RetryPolicy != nil {
+			action.RetryPolicy.RefreshClusterOnRetry = true
+		}
+	}
+}
+
+func clusterName(service, version string) string {
+	return service + "-" + version
+}
+
+// retryPolicy returns nil for services without retries.
+func retryPolicy(service string, r mesh.Retries) *route.RetryPolicy {
+	if r.Service != service {
+		return nil
+	}
+	p := &route.RetryPolicy{
+		RetryOn:    "5xx", // includes timed out attempts
+		NumRetries: wrapperspb.UInt32(r.Max),
+		RetryHostPredicate: []*route.RetryPolicy_RetryHostPredicate{{
+			Name: "envoy.retry_host_predicates.previous_hosts",
+			ConfigType: &route.RetryPolicy_RetryHostPredicate_TypedConfig{
+				TypedConfig: mustAny(&previoushosts.PreviousHostsPredicate{}),
+			},
+		}},
+		// How often to pick again when the choice is an instance already tried. Best
+		// of 2 needs many picks to get past an idle one. Full scan can't: it picks
+		// the same least busy instance every time.
+		HostSelectionRetryMaxAttempts: 20,
+	}
+	if r.PerTryTimeoutMs > 0 {
+		p.PerTryTimeout = millis(r.PerTryTimeoutMs)
+	}
+	return p
+}
+
+func httpFault(f mesh.Faults) *fault.HTTPFault {
+	out := &fault.HTTPFault{}
+	if f.DelayMs > 0 && f.DelayPercent > 0 {
+		out.Delay = &commonfault.FaultDelay{
+			FaultDelaySecifier: &commonfault.FaultDelay_FixedDelay{FixedDelay: millis(f.DelayMs)},
+			Percentage:         percent(f.DelayPercent),
+		}
+	}
+	if f.AbortPercent > 0 {
+		out.Abort = &fault.FaultAbort{
+			ErrorType:  &fault.FaultAbort_HttpStatus{HttpStatus: f.AbortStatus},
+			Percentage: percent(f.AbortPercent),
+		}
+	}
+	return out
+}
+
+func httpListener(name, addr string, port uint32, filters ...*hcm.HttpFilter) *listener.Listener {
+	manager := &hcm.HttpConnectionManager{
+		StatPrefix: name,
+		RouteSpecifier: &hcm.HttpConnectionManager_Rds{Rds: &hcm.Rds{
+			RouteConfigName: name,
+			ConfigSource:    adsSource(),
+		}},
+		HttpFilters: append(filters, httpFilter("envoy.filters.http.router", &router.Router{})),
+	}
+	return &listener.Listener{
+		Name:    name,
+		Address: address(addr, port),
+		FilterChains: []*listener.FilterChain{{Filters: []*listener.Filter{{
+			Name:       "envoy.filters.network.http_connection_manager",
+			ConfigType: &listener.Filter_TypedConfig{TypedConfig: mustAny(manager)},
+		}}}},
+	}
+}
+
+func httpFilter(name string, config proto.Message) *hcm.HttpFilter {
+	return &hcm.HttpFilter{Name: name, ConfigType: &hcm.HttpFilter_TypedConfig{TypedConfig: mustAny(config)}}
+}
+
+func serviceCluster(name string, s mesh.Settings) *cluster.Cluster {
+	c := &cluster.Cluster{
+		Name:                 name,
+		ConnectTimeout:       durationpb.New(time.Second),
+		ClusterDiscoveryType: &cluster.Cluster_Type{Type: cluster.Cluster_EDS},
+		EdsClusterConfig:     &cluster.Cluster_EdsClusterConfig{EdsConfig: adsSource()},
+		LoadBalancingPolicy:  loadBalancingPolicy(s.LoadBalancing),
+		CircuitBreakers: &cluster.CircuitBreakers{Thresholds: []*cluster.CircuitBreakers_Thresholds{{
+			MaxRequests: wrapperspb.UInt32(s.Limits.Requests),
+			MaxRetries:  wrapperspb.UInt32(s.Limits.Retries),
+		}}},
+	}
+	if s.Ejection.Failures > 0 {
+		c.OutlierDetection = &cluster.OutlierDetection{
+			Consecutive_5Xx:  wrapperspb.UInt32(s.Ejection.Failures), // includes attempts that timed out
+			BaseEjectionTime: durationpb.New(time.Duration(s.Ejection.Seconds) * time.Second),
+			Interval:         durationpb.New(time.Second), // how often to look for ejections that are over
+			// Envoy's default of 10% would never eject one of two instances.
+			MaxEjectionPercent: wrapperspb.UInt32(50),
+			// Off, so that only failures in a row count.
+			EnforcingSuccessRate: wrapperspb.UInt32(0),
+		}
+	}
+	return c
+}
+
+func loadBalancingPolicy(lb mesh.LoadBalancing) *cluster.LoadBalancingPolicy {
+	var locality *lbcommon.LocalityLbConfig
+	if usesWeights(lb.LocalPercent) {
+		locality = &lbcommon.LocalityLbConfig{LocalityConfigSpecifier: &lbcommon.LocalityLbConfig_LocalityWeightedLbConfig_{
+			LocalityWeightedLbConfig: &lbcommon.LocalityLbConfig_LocalityWeightedLbConfig{},
+		}}
+	}
+	var slowStart *lbcommon.SlowStartConfig
+	if lb.WarmUpSeconds > 0 {
+		slowStart = &lbcommon.SlowStartConfig{
+			SlowStartWindow: durationpb.New(time.Duration(lb.WarmUpSeconds) * time.Second),
+		}
+	}
+
+	var name string
+	var config proto.Message
+	switch lb.Algorithm {
+	case mesh.Random:
+		name, config = "random", &random.Random{LocalityLbConfig: locality}
+	case mesh.RingHash:
+		name, config = "ring_hash", &ringhash.RingHash{LocalityWeightedLbConfig: locality.GetLocalityWeightedLbConfig()}
+	case mesh.LeastRequest, mesh.LeastRequestFullScan:
+		method := leastrequest.LeastRequest_N_CHOICES
+		if lb.Algorithm == mesh.LeastRequestFullScan {
+			method = leastrequest.LeastRequest_FULL_SCAN
+		}
+		name, config = "least_request", &leastrequest.LeastRequest{
+			SelectionMethod: method, LocalityLbConfig: locality, SlowStartConfig: slowStart,
+		}
+	default:
+		name, config = "round_robin", &roundrobin.RoundRobin{LocalityLbConfig: locality, SlowStartConfig: slowStart}
+	}
+	return &cluster.LoadBalancingPolicy{Policies: []*cluster.LoadBalancingPolicy_Policy{{
+		TypedExtensionConfig: &core.TypedExtensionConfig{
+			Name: "envoy.load_balancing_policies." + name, TypedConfig: mustAny(config),
+		},
+	}}}
+}
+
+// usesWeights reports whether the local share is set by weights. A share of 100 is
+// done with priorities instead, as a weight of 0 would rule out failing over.
+func usesWeights(localPercent uint32) bool {
+	return localPercent > 0 && localPercent < 100
+}
+
+func staticCluster(name, addr string, port uint32) *cluster.Cluster {
+	return &cluster.Cluster{
+		Name:                 name,
+		ConnectTimeout:       durationpb.New(time.Second),
+		ClusterDiscoveryType: &cluster.Cluster_Type{Type: cluster.Cluster_STATIC},
+		LoadAssignment: &endpoint.ClusterLoadAssignment{
+			ClusterName: name,
+			Endpoints:   []*endpoint.LocalityLbEndpoints{{LbEndpoints: []*endpoint.LbEndpoint{lbEndpoint(addr, port)}}},
+		},
+	}
+}
+
+// serviceEndpoints groups the ready instances of one version of a service by
+// datacenter, as seen by a caller in callerDC. Without a local share the groups have equal priority and no
+// weights, so all instances are treated alike.
+func serviceEndpoints(service, version string, instances []mesh.Instance, callerDC string, localPercent uint32) *endpoint.ClusterLoadAssignment {
+	out := &endpoint.ClusterLoadAssignment{ClusterName: clusterName(service, version)}
+	for _, dc := range mesh.Datacenters {
+		group := &endpoint.LocalityLbEndpoints{Locality: &core.Locality{Region: dc}}
+		for _, i := range instances {
+			if i.Service == service && i.Version == version && i.DC == dc && i.Status == mesh.Ready {
+				group.LbEndpoints = append(group.LbEndpoints, lbEndpoint(i.IP, mesh.InboundPort))
+			}
+		}
+		if usesWeights(localPercent) {
+			weight := 100 - localPercent
+			if dc == callerDC {
+				// Shared out as if each of the others had its own equal part of the rest.
+				weight = localPercent * uint32(len(mesh.Datacenters)-1)
+			}
+			group.LoadBalancingWeight = wrapperspb.UInt32(weight)
+		}
+		if localPercent == 100 && dc != callerDC {
+			group.Priority = 1
+		}
+		out.Endpoints = append(out.Endpoints, group)
+	}
+	return out
+}
+
+func lbEndpoint(addr string, port uint32) *endpoint.LbEndpoint {
+	return &endpoint.LbEndpoint{HostIdentifier: &endpoint.LbEndpoint_Endpoint{
+		Endpoint: &endpoint.Endpoint{Address: address(addr, port)},
+	}}
+}
+
+func address(addr string, port uint32) *core.Address {
+	return &core.Address{Address: &core.Address_SocketAddress{SocketAddress: &core.SocketAddress{
+		Address:       addr,
+		PortSpecifier: &core.SocketAddress_PortValue{PortValue: port},
+	}}}
+}
+
+func adsSource() *core.ConfigSource {
+	return &core.ConfigSource{
+		ResourceApiVersion:    core.ApiVersion_V3,
+		ConfigSourceSpecifier: &core.ConfigSource_Ads{Ads: &core.AggregatedConfigSource{}},
+	}
+}
+
+func matchAll() *route.RouteMatch {
+	return &route.RouteMatch{PathSpecifier: &route.RouteMatch_Prefix{Prefix: "/"}}
+}
+
+func percent(n uint32) *typev3.FractionalPercent {
+	return &typev3.FractionalPercent{Numerator: n, Denominator: typev3.FractionalPercent_HUNDRED}
+}
+
+func millis(n uint32) *durationpb.Duration {
+	return durationpb.New(time.Duration(n) * time.Millisecond)
+}
+
+func mustAny(m proto.Message) *anypb.Any {
+	a := &anypb.Any{}
+	// Deterministic, because versions are assigned by comparing content.
+	err := anypb.MarshalFrom(a, m, proto.MarshalOptions{Deterministic: true})
+	if err != nil {
+		panic(fmt.Sprintf("marshal %T: %v", m, err)) // only for invalid UTF-8 in our own constants
+	}
+	return a
+}

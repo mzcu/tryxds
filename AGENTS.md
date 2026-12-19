@@ -1,0 +1,111 @@
+# tryxds
+
+Try xDS is a local tool used for exploration of Envoy proxy functionality in service mesh context.
+
+It has the following components:
+
+- ControlPlane: xDS control plane server written in Go which allows dynamic configuration of Envoy sidecar instances
+
+- MeshedApp: an demo application which has a couple of http endpoints which respond directly, and a couple of them which call out to different instances of the same app. All traffic (in and out) is proxied via Envoy sidecar on localhost.
+
+- UI: A web UI which:
+  - allows live view of service mesh topology in a simulated two datacenter setup
+  - shows telemetry for all the involved apps and sidecars
+  - allows to reconfigure complete mesh or particular instances. e.g.:
+    - enforce request deadline in the mesh
+    - introduce latency or certain request failure rate
+    - change load balancing algorithms and parameters
+    - introduce bias for instances in local datacenter
+    - add or remove instances at different locations
+
+## Keep this file up to date
+
+Update this file in the same change as the code whenever something it describes changes: features, what is not built yet, how to run and test, layout, how things work, or a pitfall worth knowing. Correct or remove what is no longer true instead of only adding to it.
+
+## Restart the mesh after changes
+
+After every change to the code, the UI or the Docker files, once the checks pass, run `docker compose up --build -d` so that the running mesh is the current version. Then check that all instances are ready at http://localhost:8090. A restart loses settings, faults of single instances and added instances: read them from `GET /api/mesh` before, and put them back through the API after. Changes to documentation alone need no restart.
+
+## Status
+
+Live view:
+
+- topology, and telemetry of sidecars and apps
+- the xDS updates sent to each sidecar, with its answer and a diff
+- each Envoy's config dump
+
+Can be changed from the UI while the mesh runs:
+
+- generated traffic and the request deadline
+- load balancing: round robin, random, by user (ring hash), least request with best of 2 or full scan; share of calls that stay in the datacenter; warm-up of new instances
+- retries with a timeout per attempt, ejection of failing instances (outlier detection), limits on concurrent requests and retries (circuit breakers)
+- canary: a share of calls to v2 of one service, only copies of them (mirroring), users who always get v2, retries on the other version
+- added latency and failures, for the whole mesh or one instance
+- instances: add or remove in either datacenter, as v1 or v2
+
+The UI can also send a single request, show which instances answered it, and choose them with a `dtab-local` header.
+
+Everything except faults is mesh-wide. Settings and added instances are kept in memory and are lost on restart.
+
+## Run
+
+Needs only Docker.
+
+- Start: `docker compose up --build`, then open http://localhost:8090
+- Stop: Ctrl-C or `docker compose down`. The control plane removes the instances it started. If it was killed, the next start removes them.
+- Go checks: `go vet ./... && go test ./...`
+- UI: `cd ui && npm install && npm run build`. `npm run dev` serves the UI with live reload and uses the control plane on port 8090.
+
+## Layout
+
+- `cmd/controlplane`: starts everything and cleans up on exit
+- `cmd/meshedapp`: the demo app. `/hello` and `/work?ms=` answer directly, `/call/{service}` and `/chain?via=a,b` call other services
+- `internal/mesh`: services, datacenters, replica counts, ports, settings and their limits. Start here to change the mesh
+- `internal/xds`: mesh state to Envoy resources, the ADS server, the history of updates, and the sidecar bootstrap
+- `internal/fleet`: adds and removes instances without failing requests
+- `internal/docker`: runs instances as containers
+- `internal/telemetry`: scrapes sidecars and apps, computes rates
+- `internal/traffic`: load generator, and single requests sent from the UI
+- `internal/api`: JSON API (routes are listed at `New`) and UI files
+- `ui`: React, TypeScript, Vite
+
+## How it works
+
+- Compose runs only the control plane, which has the Docker socket mounted and publishes its port on 127.0.0.1 only. It starts two containers per instance: the app, and Envoy in the app's network namespace, so the two share localhost as in a Kubernetes pod. Both programs are in one image.
+- The control plane labels both containers of an instance with the Compose project and the instance's service, so Docker tools group them under `frontend`, `orders` and `inventory`. `docker compose ps` lists only the control plane; use `docker ps --filter label=tryxds.instance` for the instances.
+- Requests go frontend → orders → inventory. The app listens on loopback only, so inbound traffic must pass its sidecar on port 15006. The app calls others through 127.0.0.1:15001, where the sidecar routes by Host header.
+- Exceptions to "all traffic goes through Envoy": the control plane reads Envoy's admin port (15000) and the app's telemetry port (9090) directly, so that scraping does not show up in the telemetry.
+- An instance is `starting`, `ready` or `stopping`. It has its configuration from the start, as Envoy does not report ready without, but it is in the endpoints only while ready. A removed one gets 5 seconds to finish its requests. Numbers in IDs are not used again.
+- Datacenter share: at 0, all instances of a service are treated alike. From 1 to 99, locality weights choose the datacenter first and then the algorithm chooses in it. At 100, other datacenters have a lower priority and get calls only if no local instance is healthy. Endpoints therefore differ by the caller's datacenter.
+- Requests carry an `x-user` header with one of 100 users, which the app passes on. Ring hash goes by it.
+- Ejection counts failures in a row, including attempts that timed out, per caller. At most half of the instances of a service's version are ejected, so a single v2 instance never is.
+- Least request takes the less busy of two random picks, or of all instances with full scan. It steers around slow instances, because those have more requests in progress. With two instances, only full scan avoids picking the slow one twice. Each sidecar knows only its own requests, so the effect grows with traffic.
+- Each version of a service has its own cluster and endpoints, such as `orders-v1` and `orders-v2`, also while it has no instances. The outbound route chooses the version, so every canary change is only an RDS update. v2 gets nothing that the canary settings do not send it. Frontend has no v2, because the load generator calls it directly.
+- v2 runs the same program as v1. Give its instances faults to make it behave differently.
+- The route for canary users comes before the one with the weights, because the first match counts. These users get v2 even when the others only have their calls copied.
+- `dtab-local: /s/orders => /i/orders-east-1; /s/inventory => /i/inventory-west-1` sends calls to these services to exactly these instances, of any version and whatever the canary says. The app passes the header on. Only this form of dtab is supported, with one rule per service. A wrong header gets 400 from the first sidecar; an instance that is missing, not ready or ejected gets 503.
+- For that, every ready instance has its own outbound route, before the canary's routes (`internal/xds/dtab.go`). The route gives the instance's address to a small Lua filter, which makes it the only host the router may use. Adding or removing an instance therefore changes routes as well as endpoints.
+- The deadline applies to the whole mesh. Faults are mesh-wide, or replaced as a whole for one instance, and are injected by the sidecar of the instance receiving the request.
+
+- Every sidecar has its own version number per configuration type, which goes up only when the content changes, so a change is sent only to the sidecars and types it affects. The last 500 updates are kept in memory.
+
+- Retries cover calls to one chosen service. With the same timeout at every hop, an outer call would time out before the inner one could be retried. The deadline covers all attempts together.
+
+## Things to know before changing it
+
+- Full scan and retries work against each other. After a timed out attempt the slow instance looks idle, so full scan picks it again and `previous_hosts` cannot prevent that. Measured with 400 ms added to one inventory instance, 100 ms per attempt and 100 requests/s: full scan failed about 4% of calls with 1 retry and none with 3. With 1 retry, best of 2 failed at most 0.1% and round robin none.
+- A retry stays with the version chosen first, so ordinary retries do not help against a broken v2. "Retry on the other version" sets `refresh_cluster_on_retry`. Envoy's API docs do not list weighted clusters for it, but `weighted_cluster_specifier.cc` in v1.40.2 supports them. It works both ways: with 5% to v2 and one of two v1 instances failing, v2 got about half of all calls.
+- Calls with a chosen instance are not retried, because Envoy forgets the chosen host on a retry and would use any other (`overrideHostToSelect` in its `router.h`).
+- Envoy rejects regexes with a program size over 100. The sidecar bootstrap raises that to 2000 for the `dtab-local` routes and for long lists of canary users.
+- Calls to a version without ready instances fail. Envoy does not use the other version instead. Mirrored calls fail unnoticed.
+- Envoy allows 3 retries at a time per cluster by default (circuit breaker). The limits in the UI start at Envoy's defaults.
+- Calls over the request limit are counted in `upstream_rq_active_overflow`, not `upstream_rq_pending_overflow`.
+- Ejection goes by what a caller sees. An instance that only passes on failures of a service it calls can be ejected as well, which is easiest to see with 100% local calls.
+- Calls cancelled because the caller's deadline passed do not count for ejection. A timeout per attempt does.
+- After a rejected update, Envoy's next request names the version it still uses, and go-control-plane would answer by sending the rejected one again, endlessly. `internal/xds/server.go` prevents that by changing the version in the request.
+- Put anything the UI can change in route configuration (RDS), clusters or endpoints, not in listeners. After a listener change, open connections keep the old settings until they drain.
+- When clusters change, endpoints must be sent again even if they are the same, or Envoy waits 15 seconds before using the changed cluster. `setVersions` does this, so the xDS page shows endpoint updates that changed nothing.
+- A changed cluster starts its per-instance request counters again from 0. Telemetry allows for that. It also forgets ejections, and all instances warm up again, at the same pace. Most settings change clusters; the deadline, retries and faults change only routes, and another share between 1 and 99 only endpoints.
+- The inbound deadline is `max_stream_duration`, not the route `timeout`, because a route timeout does not count injected delay. Set route timeouts explicitly: leaving one out means 15 seconds.
+- Each sidecar applies the full deadline anew; the remaining time is not passed on. In practice the first instance's deadline ends the request, and the cancellation travels down the chain.
+- Envoy counts cancelled calls in `rq_total` but in neither `rq_success` nor `rq_error`. Telemetry treats them as errors.

@@ -1,0 +1,12 @@
+# Runs the control plane, which starts all mesh instances itself.
+name: tryxds
+services:
+  controlplane:
+    build: .
+    image: tryxds:latest
+    ports: ["127.0.0.1:8090:8090"]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock"]
+    stop_grace_period: 60s # it removes the instances when stopping
+networks:
+  default:
+    name: tryxds
