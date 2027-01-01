@@ -49,7 +49,7 @@ func main() {
 	mux.HandleFunc("GET /work", a.sleep)
 	// Answered after calling other services.
 	mux.HandleFunc("GET /call/{service}", func(w http.ResponseWriter, r *http.Request) {
-		a.call(w, r, r.PathValue("service"), "/hello")
+		a.call(w, r, deadlineOf(r), r.PathValue("service"), "/hello")
 	})
 	mux.HandleFunc("GET /chain", a.chain)
 
@@ -76,12 +76,18 @@ func (a *app) sleep(w http.ResponseWriter, r *http.Request) {
 // chain works a little, or as mesh.Work says, then calls the first service in ?via= with
 // the rest of the list.
 func (a *app) chain(w http.ResponseWriter, r *http.Request) {
-	if limited, done := a.work.do(r.Context()); !limited {
+	deadline := deadlineOf(r)
+	out := a.self
+	switch a.work.do(r.Context(), deadline) {
+	case unlimited:
 		simulateWork(r.Context(), time.Duration(5+rand.IntN(15))*time.Millisecond)
-	} else if !done {
-		out := a.self
+	case queueFull:
 		out.Error = "overloaded: too many requests are waiting"
 		a.respond(w, 503, out)
+		return
+	case expired:
+		out.Error = "too little time left to finish this"
+		a.respond(w, 504, out)
 		return
 	}
 	next, rest, _ := strings.Cut(r.FormValue("via"), ",")
@@ -89,12 +95,22 @@ func (a *app) chain(w http.ResponseWriter, r *http.Request) {
 		a.respond(w, 200, a.self)
 		return
 	}
-	a.call(w, r, next, "/chain?via="+rest)
+	a.call(w, r, deadline, next, "/chain?via="+rest)
+}
+
+// deadlineOf returns when the caller stops waiting, or zero if it did not say.
+func deadlineOf(r *http.Request) time.Time {
+	ms, err := strconv.Atoi(r.Header.Get(mesh.RemainingHeader))
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Now().Add(time.Duration(ms) * time.Millisecond)
 }
 
 // call passes on the upstream's status, so a failure stays visible up the chain.
 // It gives up when the caller does, because it uses the incoming request's context.
-func (a *app) call(w http.ResponseWriter, r *http.Request, service, path string) {
+// The sidecar gets what is left until the deadline, unless that is zero.
+func (a *app) call(w http.ResponseWriter, r *http.Request, deadline time.Time, service, path string) {
 	out := a.self
 	url := fmt.Sprintf("http://127.0.0.1:%d%s", mesh.OutboundPort, path)
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, url, nil)
@@ -108,6 +124,16 @@ func (a *app) call(w http.ResponseWriter, r *http.Request, service, path string)
 		if v := r.Header.Get(name); v != "" {
 			req.Header.Set(name, v)
 		}
+	}
+
+	if !deadline.IsZero() {
+		left := time.Until(deadline).Milliseconds()
+		if left <= 0 { // for Envoy, 0 would be no limit
+			out.Error = "no time left to call " + service
+			a.respond(w, 504, out)
+			return
+		}
+		req.Header.Set(mesh.TimeoutHeader, strconv.FormatInt(left, 10))
 	}
 
 	res, err := a.sidecar.Do(req)

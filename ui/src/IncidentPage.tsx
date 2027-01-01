@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { startIncident, stopIncident, type Incident, type PhaseName, type Point, type Protection, type Run } from './api'
+import { startIncident, stopIncident, type ComparisonName, type Incident, type PhaseName, type Point, type Protection, type Run } from './api'
 import { percent } from './format'
 import { useWidth } from './hooks'
 
@@ -12,7 +12,17 @@ const PROTECTIONS: Record<Protection, { name: string; what: string }> = {
     name: 'App stops when cancelled',
     what: 'Retries are unlimited, but inventory drops calls whose caller gave up. Otherwise it finishes them.',
   },
+  pass_deadline: {
+    name: 'Time left passed on',
+    what: 'Retries are unlimited, but inventory knows how long callers wait, and turns down what it can’t finish in time.',
+  },
+  pass_deadline_budget: {
+    name: 'Time left and 20% budget',
+    what: 'Inventory turns down what it can’t finish in time, and retries may be 20% of the calls in progress.',
+  },
 }
+
+const COMPARISONS: Record<ComparisonName, string> = { retries: 'Limits on retries', deadlines: 'Deadlines' }
 
 const phaseName = (name: PhaseName, i: Incident) =>
   ({ before: 'Normal', slow: `${i.slowdown}× slower`, after: 'Fine again' })[name]
@@ -41,9 +51,11 @@ function stage(incident: Incident, run: Run) {
 }
 
 export function IncidentPage({ incident, onUpdate }: { incident: Incident; onUpdate: (i: Incident) => void }) {
+  const [compare, setCompare] = useState<ComparisonName>('retries')
   const [protection, setProtection] = useState<Protection>('unlimited')
   const [error, setError] = useState('')
   const [hidden, setHidden] = useState<Protection[]>([])
+  const { protections } = incident.comparisons.find((c) => c.name === compare)!
   const running = incident.runs.find(inProgress)
   const act = async (action: () => Promise<Incident>) => {
     try {
@@ -54,7 +66,7 @@ export function IncidentPage({ incident, onUpdate }: { incident: Incident; onUpd
     }
   }
   // The newest run with each protection, without ones that were stopped early.
-  const latest = incident.protections.flatMap(
+  const latest = protections.flatMap(
     (p) => incident.runs.find((r) => r.protection === p && r.state !== 'stopped') ?? [],
   )
   const shown = latest.filter((r) => !hidden.includes(r.protection))
@@ -77,13 +89,30 @@ export function IncidentPage({ incident, onUpdate }: { incident: Incident; onUpd
               }}
             >
               <label>
+                <span>Compare</span>
+                <select
+                  value={compare}
+                  onChange={(e) => {
+                    setCompare(e.target.value as ComparisonName)
+                    setProtection('unlimited') // part of every comparison
+                  }}
+                >
+                  {incident.comparisons.map((c) => (
+                    <option key={c.name} value={c.name}>
+                      {COMPARISONS[c.name]}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
                 <span>Protection</span>
                 <select
                   value={running?.protection ?? protection}
                   disabled={!!running}
                   onChange={(e) => setProtection(e.target.value as Protection)}
                 >
-                  {incident.protections.map((p) => (
+                  {/* The one running can be from the other comparison. */}
+                  {(running && !protections.includes(running.protection) ? [running.protection] : protections).map((p) => (
                     <option key={p} value={p}>
                       {PROTECTIONS[p].name}
                     </option>

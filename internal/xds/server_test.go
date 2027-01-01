@@ -66,7 +66,7 @@ func routeResponse(nonce, version string, deadlineMs uint32) *discovery.Discover
 	return &discovery.DiscoveryResponse{
 		TypeUrl: resource.RouteType, Nonce: nonce, VersionInfo: version,
 		Resources: []*anypb.Any{
-			mustAny(inboundRoutes(0, mesh.Faults{})),
+			mustAny(inboundRoutes(mesh.Settings{}, mesh.Faults{})),
 			mustAny(outboundRoutes(mesh.Settings{DeadlineMs: deadlineMs})),
 		},
 	}

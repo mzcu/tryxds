@@ -6,6 +6,7 @@ import (
 
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	fault "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/fault/v3"
+	mutation "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	leastrequest "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/least_request/v3"
 	random "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/random/v3"
 	ringhash "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/ring_hash/v3"
@@ -103,6 +104,30 @@ func TestDeadlineAppliesInBothDirections(t *testing.T) {
 					t.Errorf("timeout for %s = %v, want %dms", vh.Name, timeout, want)
 				}
 			}
+		}
+	}
+}
+
+func TestDeadlineIsPassedOnOnlyIfAsked(t *testing.T) {
+	st := testState()
+	for _, pass := range []bool{false, true} {
+		st.Settings.PassDeadline = pass
+		s := snapshot(t, st, 0)
+		want := int64(0)
+		if pass {
+			want = 250
+		}
+		r := routes(t, s, inbound).VirtualHosts[0].Routes[0]
+		m := &mutation.HeaderMutationPerRoute{}
+		if err := r.TypedPerFilterConfig[mutationFilter].UnmarshalTo(m); err != nil {
+			t.Fatal(err)
+		}
+		if removed := len(m.Mutations.RequestMutations) == 1; removed == pass {
+			t.Errorf("pass %v: header removed = %v", pass, removed)
+		}
+		in := r.GetRoute()
+		if got := in.Timeout.AsDuration().Milliseconds(); got != want {
+			t.Errorf("pass %v: timeout told to the app = %d, want %d", pass, got, want)
 		}
 	}
 }

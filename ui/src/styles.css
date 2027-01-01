@@ -880,7 +880,8 @@ main.single {
   display: block;
 }
 
-/* One colour for each protection, in the charts and their legend. */
+/* One colour for each protection, in the charts and their legend. Only those of one
+   comparison show together. */
 .unlimited {
   --series: light-dark(#257de0, #338ced);
 }
@@ -895,6 +896,14 @@ main.single {
 
 .no_retries {
   --series: light-dark(#f2a600, #d28e05);
+}
+
+.pass_deadline {
+  --series: light-dark(#f2a600, #d28e05);
+}
+
+.pass_deadline_budget {
+  --series: light-dark(#008a17, #0aac23);
 }
 
 .app_stops {
@@ -912,6 +921,15 @@ main.single {
 
 .comparison .check {
   min-height: 0;
+}
+
+/* Hard to tell from the colour of pass_deadline for some people. */
+.key.pass_deadline_budget {
+  background: repeating-linear-gradient(90deg, var(--series) 0 4px, transparent 4px 6px);
+}
+
+path.series.pass_deadline_budget {
+  stroke-dasharray: 5 3;
 }
 
 path.series {

@@ -10,7 +10,7 @@ import (
 
 // View is everything about the incident that the UI and experiments need.
 type View struct {
-	Protections []Protection `json:"protections"`
+	Comparisons []Comparison `json:"comparisons"`
 	Phases      []Phase      `json:"phases"`
 	TrafficRPS  uint32       `json:"trafficRps"`
 	// Slowdown is how many times longer inventory takes in the second phase.
@@ -42,6 +42,7 @@ type Point struct {
 	// The rest is about inventory, and null if an instance did not answer in time.
 	Arrived  *int64 `json:"arrived"`  // calls, including retries
 	Rejected *int64 `json:"rejected"` // because too many were waiting
+	Expired  *int64 `json:"expired"`  // turned down, as too little time was left
 	Done     *int64 `json:"done"`
 	Wasted   *int64 `json:"wasted"` // part of done, for callers that had given up
 	Queued   *int64 `json:"queued"` // at the end of the second
@@ -76,7 +77,7 @@ func (r *Runner) View() View {
 		}
 	}
 	v := View{
-		Protections: Protections, Phases: script, TrafficRPS: s.TrafficRPS, Slowdown: slowdown,
+		Comparisons: Comparisons, Phases: script, TrafficRPS: s.TrafficRPS, Slowdown: slowdown,
 		CapacityRPS: s.Work.Capacity() * float64(instances), Runs: []Run{},
 	}
 	r.mu.Lock()
@@ -113,6 +114,7 @@ func (s *second) point(n int) Point {
 		diff := func(before, at int64) *int64 { d := at - before; return &d }
 		p.Arrived = diff(s.before.arrived, s.at.arrived)
 		p.Rejected = diff(s.before.rejected, s.at.rejected)
+		p.Expired = diff(s.before.expired, s.at.expired)
 		p.Done = diff(s.before.done, s.at.done)
 		p.Wasted = diff(s.before.wasted, s.at.wasted)
 		p.Queued = diff(0, s.at.queued)

@@ -30,9 +30,28 @@ const (
 	NoRetries  Protection = "no_retries"
 	// AppStops leaves retries unlimited, but inventory drops calls whose caller gave up.
 	AppStops Protection = "app_stops"
+	// PassDeadline leaves retries unlimited, but tells inventory how long callers wait, so
+	// that it turns calls down that it can't finish in time. It finishes all others.
+	PassDeadline Protection = "pass_deadline"
+	// PassDeadlineBudget is PassDeadline and Budget together.
+	PassDeadlineBudget Protection = "pass_deadline_budget"
 )
 
-var Protections = []Protection{Unlimited, FixedLimit, Budget, NoRetries, AppStops}
+// Comparison is a question that runs with different protections answer.
+type Comparison struct {
+	Name        string       `json:"name"`
+	Protections []Protection `json:"protections"`
+}
+
+// Each comparison starts with no protection.
+var Comparisons = []Comparison{
+	{"retries", []Protection{Unlimited, FixedLimit, Budget, NoRetries}},
+	{"deadlines", []Protection{Unlimited, AppStops, PassDeadline, PassDeadlineBudget}},
+}
+
+func known(p Protection) bool {
+	return slices.ContainsFunc(Comparisons, func(c Comparison) bool { return slices.Contains(c.Protections, p) })
+}
 
 // Phase is a part of the script.
 type Phase struct {
@@ -72,6 +91,12 @@ func settings(p Protection, slow bool) mesh.Settings {
 	case AppStops:
 		s.Limits.Retries = 10_000
 		s.Work.StopsWhenCancelled = true
+	case PassDeadline:
+		s.Limits.Retries = 10_000
+		s.PassDeadline = true
+	case PassDeadlineBudget:
+		s.Limits.RetryBudgetPercent = 20
+		s.PassDeadline = true
 	case FixedLimit: // the default settings have it
 	case Budget:
 		s.Limits.RetryBudgetPercent = 20
@@ -121,7 +146,7 @@ type second struct {
 }
 
 // counts are the sums over all inventory instances.
-type counts struct{ arrived, rejected, done, wasted, queued, busy int64 }
+type counts struct{ arrived, rejected, expired, done, wasted, queued, busy int64 }
 
 func NewRunner(ctx context.Context, store *mesh.Store) *Runner {
 	return &Runner{ctx: ctx, store: store, client: &http.Client{Timeout: 900 * time.Millisecond}}
@@ -129,7 +154,7 @@ func NewRunner(ctx context.Context, store *mesh.Store) *Runner {
 
 // Start begins a run and does not wait for its end.
 func (r *Runner) Start(p Protection) error {
-	if !slices.Contains(Protections, p) {
+	if !known(p) {
 		return fmt.Errorf("unknown protection %q", p)
 	}
 	r.mu.Lock()
@@ -281,6 +306,7 @@ func (r *Runner) count(ctx context.Context) (counts, error) {
 		}
 		sum.arrived += c.Arrived
 		sum.rejected += c.Rejected
+		sum.expired += c.Expired
 		sum.done += c.Done
 		sum.wasted += c.Wasted
 		sum.queued += c.Queued

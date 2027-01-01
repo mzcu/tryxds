@@ -143,6 +143,15 @@ const DtabHeader = "dtab-local"
 // UserHeader carries the user a request is for, which RingHash goes by.
 const UserHeader = "x-user"
 
+// Headers about the time a caller waits, in milliseconds. Envoy defines both.
+const (
+	// RemainingHeader is set by sidecars on calls while Settings.PassDeadline is on. With
+	// retries it is about a single attempt.
+	RemainingHeader = "x-envoy-expected-rq-timeout-ms"
+	// TimeoutHeader is how an app tells its own sidecar the time left for a call.
+	TimeoutHeader = "x-envoy-upstream-rq-timeout-ms"
+)
+
 type LoadBalancing struct {
 	Algorithm Algorithm `json:"algorithm"`
 	// LocalPercent is the share of calls that stay in the caller's datacenter. 0 is
@@ -301,7 +310,11 @@ func (c Canary) Validate() error {
 
 // Settings apply to the whole mesh.
 type Settings struct {
-	DeadlineMs    uint32        `json:"deadlineMs"` // 0 disables the deadline
+	DeadlineMs uint32 `json:"deadlineMs"` // 0 disables the deadline
+	// PassDeadline tells each app how much of the deadline is left, and limits its calls to
+	// that. Otherwise each sidecar starts the deadline anew. An app with limited Work also
+	// turns requests down that it can't finish in time.
+	PassDeadline  bool          `json:"passDeadline"`
 	TrafficRPS    uint32        `json:"trafficRps"` // generated load, spread over frontends
 	LoadBalancing LoadBalancing `json:"loadBalancing"`
 	Retries       Retries       `json:"retries"`

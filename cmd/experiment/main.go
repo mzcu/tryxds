@@ -1,5 +1,5 @@
-// Command experiment replays the retry storm several times with each protection, in
-// random order, and compares them. It uses the API of a running mesh.
+// Command experiment replays the retry storm several times with each protection of one
+// comparison, in random order, and compares them. It uses the API of a running mesh.
 //
 // The comparison goes to stderr, and every second of every run to stdout as CSV.
 package main
@@ -28,21 +28,26 @@ func main() {
 	log.SetFlags(log.Ltime)
 	url := flag.String("url", "http://localhost:8090", "address of the control plane")
 	repeats := flag.Int("repeats", 3, "runs with each protection")
+	compare := flag.String("compare", incident.Comparisons[0].Name, "what to compare: retries or deadlines")
 	flag.Parse()
-	if err := run(*url+"/api/incident", *repeats); err != nil {
+	n := slices.IndexFunc(incident.Comparisons, func(c incident.Comparison) bool { return c.Name == *compare })
+	if n < 0 {
+		log.Fatalf("no comparison %q", *compare)
+	}
+	if err := run(*url+"/api/incident", incident.Comparisons[n].Protections, *repeats); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(url string, repeats int) error {
+func run(url string, protections []incident.Protection, repeats int) error {
 	var plan []incident.Protection
 	for range repeats {
-		round := slices.Clone(incident.Protections)
+		round := slices.Clone(protections)
 		rand.Shuffle(len(round), func(i, j int) { round[i], round[j] = round[j], round[i] })
 		plan = append(plan, round...)
 	}
 	out := csv.NewWriter(os.Stdout)
-	if err := out.Write(strings.Split("run,protection,second,phase,sent,ok,p50_ms,p99_ms,arrived,rejected,done,wasted,queued", ",")); err != nil {
+	if err := out.Write(strings.Split("run,protection,second,phase,sent,ok,p50_ms,p99_ms,arrived,rejected,expired,done,wasted,queued", ",")); err != nil {
 		return err
 	}
 	results := map[incident.Protection][]incident.Summary{}
@@ -56,7 +61,7 @@ func run(url string, repeats int) error {
 		for _, pt := range r.Points {
 			err := out.Write([]string{
 				strconv.Itoa(r.ID), string(p), strconv.Itoa(pt.Second), pt.Phase, strconv.Itoa(pt.Sent), strconv.Itoa(pt.OK),
-				cell(pt.P50Ms), cell(pt.P99Ms), cell(pt.Arrived), cell(pt.Rejected), cell(pt.Done), cell(pt.Wasted), cell(pt.Queued),
+				cell(pt.P50Ms), cell(pt.P99Ms), cell(pt.Arrived), cell(pt.Rejected), cell(pt.Expired), cell(pt.Done), cell(pt.Wasted), cell(pt.Queued),
 			})
 			if err != nil {
 				return err
@@ -66,7 +71,7 @@ func run(url string, repeats int) error {
 			return out.Error()
 		}
 	}
-	return report(os.Stderr, results)
+	return report(os.Stderr, protections, results)
 }
 
 func replay(url string, p incident.Protection) (incident.Run, error) {
@@ -119,10 +124,10 @@ func cell[T int64 | float64](v *T) string {
 
 // report shows the values of all runs, as an average would hide that some recover and
 // others don't.
-func report(w io.Writer, results map[incident.Protection][]incident.Summary) error {
+func report(w io.Writer, protections []incident.Protection, results map[incident.Protection][]incident.Summary) error {
 	t := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(t, "\nprotection\tok before %\tok slow %\tok after %\tcalls per request after\twasted after %\trecovered after s")
-	for _, p := range incident.Protections {
+	for _, p := range protections {
 		each := func(show func(incident.Summary) string) string {
 			var out []string
 			for _, s := range results[p] {

@@ -68,6 +68,13 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
           value={value.deadlineMs}
           onChange={(deadlineMs) => edit({ deadlineMs })}
         />
+        {value.deadlineMs > 0 && (
+          <Checkbox
+            label="Pass on the time left"
+            checked={value.passDeadline}
+            onChange={(passDeadline) => edit({ passDeadline })}
+          />
+        )}
 
         <Section title="Load balancing" summary={lbSummary(lb)} open>
           <label className="field choice">

@@ -37,7 +37,7 @@ Live view:
 
 Can be changed from the UI while the mesh runs:
 
-- generated traffic and the request deadline
+- generated traffic, the request deadline, and whether the time left is passed on
 - load balancing: round robin, random, by user (ring hash), least request with best of 2 or full scan; share of calls that stay in the datacenter; warm-up of new instances
 - retries with a timeout per attempt, ejection of failing instances (outlier detection), limits on concurrent requests and retries (circuit breakers), or a retry budget
 - canary: a share of calls to v2 of one service, only copies of them (mirroring), users who always get v2, retries on the other version
@@ -45,7 +45,7 @@ Can be changed from the UI while the mesh runs:
 - capacity of one service: how long requests keep it busy, how many it works on at a time, how many wait
 - instances: add or remove in either datacenter, as v1 or v2
 
-The Retry storm page replays an incident with a fixed script and compares protections against it (`internal/incident`). `cmd/experiment` repeats the same runs and writes CSV.
+The Retry storm page replays an incident with a fixed script and compares protections against it, either limits on retries or ways to respect deadlines (`internal/incident`). `cmd/experiment` repeats the same runs and writes CSV.
 
 The UI can also send a single request, show which instances answered it, and choose them with a `dtab-local` header.
 
@@ -57,7 +57,7 @@ Needs only Docker.
 
 - Start: `docker compose up --build`, then open http://localhost:8090
 - Stop: Ctrl-C or `docker compose down`. The control plane removes the instances it started. If it was killed, the next start removes them.
-- Repeat the retry storm with each protection, with the mesh running: `docker compose exec -T controlplane /experiment -repeats 3 > runs.csv`. A run takes about 80 seconds, and there are 5 protections. The comparison is printed at the end.
+- Repeat the retry storm with each protection, with the mesh running: `docker compose exec -T controlplane /experiment -compare retries -repeats 3 > runs.csv`, or with `-compare deadlines`. A run takes about 80 seconds, and a comparison has 4 protections. The comparison is printed at the end.
 - Go checks: `go vet ./... && go test ./...`
 - UI: `cd ui && npm install && npm run build`. `npm run dev` serves the UI with live reload and uses the control plane on port 8090.
 
@@ -123,5 +123,8 @@ Needs only Docker.
 - When clusters change, endpoints must be sent again even if they are the same, or Envoy waits before using the changed cluster. `setVersions` does this, so the xDS page shows endpoint updates that changed nothing. They can still arrive too early when clusters change twice within milliseconds. Envoy then uses the endpoints it has after `initial_fetch_timeout`, set to 1 second instead of the default 15.
 - A changed cluster starts its per-instance request counters again from 0. Telemetry allows for that. It also forgets ejections, and all instances warm up again, at the same pace. Most settings change clusters; the deadline, retries and faults change only routes, and another share between 1 and 99 only endpoints.
 - The inbound deadline is `max_stream_duration`, not the route `timeout`, because a route timeout does not count injected delay. Set route timeouts explicitly: leaving one out means 15 seconds.
-- Each sidecar applies the full deadline anew; the remaining time is not passed on. In practice the first instance's deadline ends the request, and the cancellation travels down the chain.
+- With "Pass on the time left", a sidecar tells the next one and its app how long the caller waits (`x-envoy-expected-rq-timeout-ms`; with retries, for that attempt). The app takes off the time it used and gives the rest to its own sidecar (`x-envoy-upstream-rq-timeout-ms`). An app with limited capacity turns a request down with 504 if its turn comes with less time left than the median of its work. Requests it accepts are finished either way.
+- Envoy removes those headers from requests it does not take for internal. Therefore the listeners have `use_remote_address` and `internal_address_config`.
+- Without passing it on, the receiving sidecar drops the header. Removing it on the sending side does not work: the router adds it again to retries, and that alone ended the retry storm.
+- Without the time left, each sidecar applies the full deadline anew. In practice the first instance's deadline ends the request, and the cancellation travels down the chain.
 - Envoy counts cancelled calls in `rq_total` but in neither `rq_success` nor `rq_error`. Telemetry treats them as errors.

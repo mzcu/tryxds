@@ -56,6 +56,7 @@ export interface Settings {
   limits: Limits
   work: Work
   deadlineMs: number
+  passDeadline: boolean
   trafficRps: number
   faults: Faults
 }
@@ -107,7 +108,8 @@ export interface Mesh {
   edges: Edge[]
 }
 
-export type Protection = 'unlimited' | 'fixed_limit' | 'budget' | 'no_retries' | 'app_stops'
+export type Protection = 'unlimited' | 'fixed_limit' | 'budget' | 'no_retries' | 'app_stops' | 'pass_deadline' | 'pass_deadline_budget'
+export type ComparisonName = 'retries' | 'deadlines'
 export type PhaseName = 'before' | 'slow' | 'after'
 
 /** One second of a run. The fields after p99Ms are about inventory. */
@@ -120,6 +122,7 @@ export interface Point {
   p99Ms: number | null
   arrived: number | null
   rejected: number | null
+  expired: number | null
   done: number | null
   wasted: number | null
   queued: number | null
@@ -142,7 +145,7 @@ export interface Run {
 }
 
 export interface Incident {
-  protections: Protection[]
+  comparisons: { name: ComparisonName; protections: Protection[] }[]
   phases: { name: PhaseName; seconds: number }[]
   trafficRps: number
   slowdown: number

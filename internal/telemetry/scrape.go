@@ -25,6 +25,7 @@ type AppCounters struct {
 	// Only counted while the app's work is limited, see mesh.Work.
 	Arrived  int64 `json:"arrived"`
 	Rejected int64 `json:"rejected"` // the queue was full
+	Expired  int64 `json:"expired"`  // turned down, as too little of the deadline was left
 	Done     int64 `json:"done"`     // a worker was busy with it, also if it stopped early
 	Wasted   int64 `json:"wasted"`   // part of Done: the caller had given up
 	Busy     int64 `json:"busy"`     // workers in use now

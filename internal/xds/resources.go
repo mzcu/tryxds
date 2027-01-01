@@ -6,12 +6,14 @@ import (
 	"time"
 
 	cluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	mutationrules "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpoint "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	listener "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	route "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	commonfault "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/common/fault/v3"
 	fault "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/fault/v3"
+	mutation "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_mutation/v3"
 	toMetadata "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/header_to_metadata/v3"
 	router "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	hcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
@@ -36,10 +38,11 @@ import (
 )
 
 const (
-	inbound     = "inbound"
-	outbound    = "outbound"
-	localApp    = "local_app"
-	faultFilter = "envoy.filters.http.fault"
+	inbound        = "inbound"
+	outbound       = "outbound"
+	localApp       = "local_app"
+	faultFilter    = "envoy.filters.http.fault"
+	mutationFilter = "envoy.filters.http.header_mutation"
 )
 
 // buildSnapshot returns the complete configuration of one sidecar, without versions.
@@ -60,11 +63,12 @@ func buildSnapshot(st mesh.State, self mesh.Instance) (*cache.Snapshot, error) {
 		resource.ClusterType:  clusters,
 		resource.EndpointType: endpoints,
 		resource.ListenerType: {
-			httpListener(inbound, "0.0.0.0", mesh.InboundPort, httpFilter(faultFilter, &fault.HTTPFault{})),
+			httpListener(inbound, "0.0.0.0", mesh.InboundPort,
+				httpFilter(mutationFilter, &mutation.HeaderMutation{}), httpFilter(faultFilter, &fault.HTTPFault{})),
 			httpListener(outbound, "127.0.0.1", mesh.OutboundPort, httpFilter(toMetadataFilter, &toMetadata.Config{})),
 		},
 		resource.RouteType: {
-			inboundRoutes(st.Settings.DeadlineMs, st.FaultsFor(self.ID)),
+			inboundRoutes(st.Settings, st.FaultsFor(self.ID)),
 			outboundRoutes(st.Settings),
 		},
 	})
@@ -75,8 +79,13 @@ func buildSnapshot(st mesh.State, self mesh.Instance) (*cache.Snapshot, error) {
 }
 
 // inboundRoutes sends everything to the local app. The deadline is a stream
-// duration limit, which unlike a route timeout also counts injected delay.
-func inboundRoutes(deadlineMs uint32, f mesh.Faults) *route.RouteConfiguration {
+// duration limit, which unlike a route timeout also counts injected delay. The route
+// timeout is what the router tells the app, unless the caller sent a shorter one.
+func inboundRoutes(s mesh.Settings, f mesh.Faults) *route.RouteConfiguration {
+	var timeoutMs uint32 // 0 replaces Envoy's 15s default
+	if s.PassDeadline {
+		timeoutMs = s.DeadlineMs
+	}
 	return &route.RouteConfiguration{
 		Name: inbound,
 		VirtualHosts: []*route.VirtualHost{{
@@ -86,15 +95,31 @@ func inboundRoutes(deadlineMs uint32, f mesh.Faults) *route.RouteConfiguration {
 				Match: matchAll(),
 				Action: &route.Route_Route{Route: &route.RouteAction{
 					ClusterSpecifier: &route.RouteAction_Cluster{Cluster: localApp},
-					Timeout:          millis(0), // replace Envoy's 15s default
+					Timeout:          millis(timeoutMs),
 					MaxStreamDuration: &route.RouteAction_MaxStreamDuration{
-						MaxStreamDuration: millis(deadlineMs),
+						MaxStreamDuration: millis(s.DeadlineMs),
 					},
 				}},
-				TypedPerFilterConfig: map[string]*anypb.Any{faultFilter: mustAny(httpFault(f))},
+				TypedPerFilterConfig: map[string]*anypb.Any{
+					faultFilter:    mustAny(httpFault(f)),
+					mutationFilter: mustAny(remainingHeader(s.PassDeadline)),
+				},
 			}},
 		}},
 	}
+}
+
+// remainingHeader keeps the time left that the caller's sidecar sent, or removes it, so
+// that neither the router nor the app go by it. Removing it in the caller's outbound route
+// is not enough, because the router adds it again when it retries.
+func remainingHeader(keep bool) *mutation.HeaderMutationPerRoute {
+	m := &mutation.Mutations{}
+	if !keep {
+		m.RequestMutations = []*mutationrules.HeaderMutation{{
+			Action: &mutationrules.HeaderMutation_Remove{Remove: mesh.RemainingHeader},
+		}}
+	}
+	return &mutation.HeaderMutationPerRoute{Mutations: m}
 }
 
 // outboundRoutes picks the destination service by Host header, and then its version.
@@ -224,7 +249,13 @@ func httpListener(name, addr string, port uint32, filters ...*hcm.HttpFilter) *l
 			RouteConfigName: name,
 			ConfigSource:    adsSource(),
 		}},
-		HttpFilters: append(filters, httpFilter("envoy.filters.http.router", &router.Router{})),
+		// Go by the time left that the caller's sidecar sent, if any.
+		HttpFilters: append(filters, httpFilter("envoy.filters.http.router", &router.Router{RespectExpectedRqTimeout: true})),
+		// Otherwise Envoy removes the headers about timeouts, as it would take all requests
+		// for ones from outside the mesh.
+		UseRemoteAddress:      wrapperspb.Bool(true),
+		SkipXffAppend:         true,
+		InternalAddressConfig: &hcm.HttpConnectionManager_InternalAddressConfig{CidrRanges: privateAddresses()},
 	}
 	return &listener.Listener{
 		Name:    name,
@@ -234,6 +265,13 @@ func httpListener(name, addr string, port uint32, filters ...*hcm.HttpFilter) *l
 			ConfigType: &listener.Filter_TypedConfig{TypedConfig: mustAny(manager)},
 		}}}},
 	}
+}
+
+func privateAddresses() []*core.CidrRange {
+	cidr := func(addr string, bits uint32) *core.CidrRange {
+		return &core.CidrRange{AddressPrefix: addr, PrefixLen: wrapperspb.UInt32(bits)}
+	}
+	return []*core.CidrRange{cidr("127.0.0.0", 8), cidr("10.0.0.0", 8), cidr("172.16.0.0", 12), cidr("192.168.0.0", 16)}
 }
 
 func httpFilter(name string, config proto.Message) *hcm.HttpFilter {

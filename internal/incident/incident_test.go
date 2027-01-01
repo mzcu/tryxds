@@ -9,10 +9,12 @@ import (
 )
 
 func TestSettingsAreValid(t *testing.T) {
-	for _, p := range Protections {
-		for _, slow := range []bool{false, true} {
-			if err := settings(p, slow).Validate(); err != nil {
-				t.Errorf("%s, slow %v: %v", p, slow, err)
+	for _, c := range Comparisons {
+		for _, p := range c.Protections {
+			for _, slow := range []bool{false, true} {
+				if err := settings(p, slow).Validate(); err != nil {
+					t.Errorf("%s, slow %v: %v", p, slow, err)
+				}
 			}
 		}
 	}
