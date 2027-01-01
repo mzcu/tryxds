@@ -1,4 +1,4 @@
-import { deleteFaults, putFaults, removeInstance, type Edge, type Instance, type Mesh } from './api'
+import { deleteFaults, putFaults, putProperties, removeInstance, type Edge, type Instance, type Mesh } from './api'
 import { FaultFields, Form, useDraft } from './Form'
 import { failing, percent, rps } from './format'
 
@@ -10,6 +10,7 @@ export function InstancePanel(props: {
 }) {
   const { instance } = props
   const draft = useDraft(instance.faults, (f) => putFaults(instance.id, f), props.onUpdate)
+  const properties = useDraft(instance.properties, (p) => putProperties(instance.id, p), props.onUpdate)
   const ejectedBy = props.edges.filter((e) => e.target === instance.id && e.ejected).map((e) => e.source)
   const calls = props.edges
     .filter((e) => e.source === instance.id)
@@ -60,6 +61,38 @@ export function InstancePanel(props: {
             </table>
           </>
         )}
+        <h3>Properties</h3>
+        <p className="path">
+          {Object.entries(instance.allProperties)
+            .sort()
+            .map(([name, value]) => (
+              <span key={name} className="tag">
+                {name}={value}
+              </span>
+            ))}
+        </p>
+        <form
+          className="properties"
+          onSubmit={(e) => {
+            e.preventDefault()
+            properties.apply()
+          }}
+        >
+          <input
+            type="text"
+            className="mono"
+            spellCheck={false}
+            aria-label="Own properties"
+            placeholder="disk=ssd,rack=a1"
+            value={properties.value}
+            onChange={(e) => properties.edit(e.target.value.replaceAll(' ', ''))}
+          />
+          <button type="submit" disabled={!properties.dirty}>
+            Set
+          </button>
+        </form>
+        {properties.error && <p className="alert">▲ {properties.error}</p>}
+        <p className="hint">Subset rules for the whole mesh can choose instances by these.</p>
         <h3>Faults at this instance</h3>
         <p className="hint">
           {instance.overridden ? 'Has its own faults; mesh-wide faults do not apply.' : 'Uses the mesh-wide faults.'}

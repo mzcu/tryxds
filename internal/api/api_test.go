@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -47,7 +48,7 @@ func TestFaultOverrideLifecycle(t *testing.T) {
 
 	call("PUT", faults, `{"delayMs":100,"delayPercent":50,"abortStatus":500,"abortPercent":0}`)
 	_, v = call("DELETE", "/api/settings", "")
-	if v.Instances[0].Overridden || v.Settings != mesh.DefaultSettings() {
+	if v.Instances[0].Overridden || !reflect.DeepEqual(v.Settings, mesh.DefaultSettings()) {
 		t.Errorf("after reset: %+v", v)
 	}
 

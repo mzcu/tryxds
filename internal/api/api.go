@@ -20,9 +20,11 @@ import (
 
 type instanceView struct {
 	mesh.Instance
-	Faults     mesh.Faults         `json:"faults"`     // in effect
-	Overridden bool                `json:"overridden"` // faults differ from the mesh-wide ones by choice
-	Telemetry  *telemetry.Instance `json:"telemetry"`  // null while unreachable
+	// AllProperties includes the ones every instance has.
+	AllProperties map[string]string   `json:"allProperties"`
+	Faults        mesh.Faults         `json:"faults"`     // in effect
+	Overridden    bool                `json:"overridden"` // faults differ from the mesh-wide ones by choice
+	Telemetry     *telemetry.Instance `json:"telemetry"`  // null while unreachable
 }
 
 type meshView struct {
@@ -64,6 +66,7 @@ type xdsView struct {
 //	DELETE /api/instances/{id}         answered before its last requests are done
 //	PUT    /api/instances/{id}/faults  mesh.Faults, overriding the mesh-wide ones
 //	DELETE /api/instances/{id}/faults  back to the mesh-wide ones
+//	PUT    /api/instances/{id}/properties  {properties}, such as "tier=gold,rack=a1"
 //
 // All of these return the resulting mesh. Changes get 409 while an incident is running,
 // see package incident:
@@ -74,7 +77,7 @@ type xdsView struct {
 //
 // To send a single request through it:
 //
-//	POST /api/requests  {entry, dtab}, both optional; returns traffic.Answer
+//	POST /api/requests  {entry, dtab, headers}, all optional; returns traffic.Answer
 //
 // The rest is about configuration sent to sidecars:
 //
@@ -92,6 +95,7 @@ func New(fleet Fleet, store *mesh.Store, incidents *incident.Runner, collector *
 	mux.HandleFunc("DELETE /api/instances/{id}", h.change(h.deleteInstance))
 	mux.HandleFunc("PUT /api/instances/{id}/faults", h.change(h.putFaults))
 	mux.HandleFunc("DELETE /api/instances/{id}/faults", h.change(h.deleteFaults))
+	mux.HandleFunc("PUT /api/instances/{id}/properties", h.change(h.putProperties))
 	mux.HandleFunc("GET /api/incident", h.getIncident)
 	mux.HandleFunc("POST /api/incident", h.postIncident)
 	mux.HandleFunc("DELETE /api/incident", h.deleteIncident)
@@ -117,7 +121,7 @@ func (h handler) getMesh(w http.ResponseWriter, _ *http.Request) {
 		view.Versions[s] = mesh.Versions(s)
 	}
 	for _, i := range st.Instances {
-		v := instanceView{Instance: i, Faults: st.FaultsFor(i.ID)}
+		v := instanceView{Instance: i, AllProperties: i.AllProperties(), Faults: st.FaultsFor(i.ID)}
 		_, v.Overridden = st.Overrides[i.ID]
 		if t, ok := byID[i.ID]; ok {
 			v.Telemetry = &t
@@ -160,11 +164,16 @@ func (h handler) deleteIncident(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h handler) postRequest(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Entry, Dtab string }
+	var req struct{ Entry, Dtab, Headers string }
 	if !decode(w, r, &req) {
 		return
 	}
-	answer, err := traffic.Send(r.Context(), h.store.State(), req.Entry, req.Dtab)
+	headers, err := mesh.ParseHeaders(req.Headers)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	answer, err := traffic.Send(r.Context(), h.store.State(), req.Entry, req.Dtab, headers)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -250,6 +259,13 @@ func (h handler) putFaults(w http.ResponseWriter, r *http.Request) {
 
 func (h handler) deleteFaults(w http.ResponseWriter, r *http.Request) {
 	h.finish(w, r, h.store.SetOverride(r.PathValue("id"), nil))
+}
+
+func (h handler) putProperties(w http.ResponseWriter, r *http.Request) {
+	var p struct{ Properties string }
+	if decode(w, r, &p) {
+		h.finish(w, r, h.store.SetProperties(r.PathValue("id"), p.Properties))
+	}
 }
 
 func (h handler) finish(w http.ResponseWriter, r *http.Request, err error) {

@@ -39,6 +39,8 @@ Can be changed from the UI while the mesh runs:
 
 - generated traffic, the request deadline, and whether the time left is passed on
 - load balancing: round robin, random, by user (ring hash), least request with best of 2 or full scan; share of calls that stay in the datacenter; warm-up of new instances
+- subsets: rules that send a share of the calls to a service, or those with certain headers, to instances with certain properties. "Prefer own datacenter" fills in rules that keep 95% of calls local and send 5% to the other datacenter, to see that it works
+- properties of an instance, such as `disk=ssd`, for these rules
 - retries with a timeout per attempt, ejection of failing instances (outlier detection), limits on concurrent requests and retries (circuit breakers), or a retry budget
 - canary: a share of calls to v2 of one service, only copies of them (mirroring), users who always get v2, retries on the other version
 - added latency and failures, for the whole mesh or one instance
@@ -47,9 +49,9 @@ Can be changed from the UI while the mesh runs:
 
 The Retry storm page replays an incident with a fixed script and compares protections against it, either limits on retries or ways to respect deadlines (`internal/incident`). `cmd/experiment` repeats the same runs and writes CSV.
 
-The UI can also send a single request, show which instances answered it, and choose them with a `dtab-local` header.
+The UI can also send a single request, show which instances answered it, choose them with a `dtab-local` header, and add `x-` headers that subset rules look at.
 
-Everything except faults is mesh-wide. Settings and added instances are kept in memory and are lost on restart.
+Everything except faults and properties is mesh-wide. Settings, properties and added instances are kept in memory and are lost on restart.
 
 ## Run
 
@@ -94,6 +96,10 @@ Needs only Docker.
 - `dtab-local: /s/orders => /i/orders-east-1; /s/inventory => /i/inventory-west-1` sends calls to these services to exactly these instances, of any version and whatever the canary says. The app passes the header on. Only this form of dtab is supported, with one rule per service. A wrong header gets 400 from the first sidecar; an instance that is missing, not ready or ejected gets 503. Retries stay at the chosen instance.
 - For that, endpoints are labelled with their instance's ID. An outbound route for requests with the header makes a filter (`header_to_metadata`) copy the ID to the request's metadata, and the subset load balancer, which wraps the configured algorithm in every service cluster, then considers only that endpoint (`internal/xds/dtab.go`). The routes know no instances, so adding or removing one changes only endpoints.
 - IDs of v2 instances contain the version, as in `orders-v2-east-1`. The route for the header picks the version's cluster by that.
+- Subset rules (`internal/xds/subsets.go`) are routes between those for `dtab-local` and the canary ones. They name the labels an endpoint must have, and the subset load balancer considers only those. It must know every combination of label names in advance, so a rule with a new combination changes the clusters; other edits change only routes.
+- Every instance has the properties `instance`, `dc`, `version` and `location`. `location` is `local` or `remote` as the caller sees it, so one rule serves both datacenters. `version` is not a label: it chooses the cluster. Without it, the canary settings choose the version and the rule an instance in it.
+- The first rule that applies to a call counts. A share is one of all calls the rule's headers match, and what is left goes to the next rule. If an earlier rule asks for headers that a later one does not, the later one gets less of the calls with these headers.
+- Generated requests have `x-tier: gold` for 20 of the 100 users, and `free` for the others. The app passes on all `x-` headers except Envoy's own and `x-forwarded-`.
 - The deadline applies to the whole mesh. Faults are mesh-wide, or replaced as a whole for one instance, and are injected by the sidecar of the instance receiving the request.
 - A service with limited capacity has workers and a queue per instance. Times are spread log-normally between a median and a p99. Other services take 5 to 20 ms and have no limit. Added latency (a fault) happens in the sidecar and uses no capacity, so it cannot overload anything.
 - Work is finished even if the caller gave up, as in an application that does not notice, unless "Stop when the caller gives up" is set. The wasted capacity is what keeps a retry storm going: with the setting, even unlimited retries do not cause one that lasts.
@@ -110,6 +116,9 @@ Needs only Docker.
 - Full scan and retries work against each other. After a timed out attempt the slow instance looks idle, so full scan picks it again and `previous_hosts` cannot prevent that. Measured with 400 ms added to one inventory instance, 100 ms per attempt and 100 requests/s: full scan failed about 4% of calls with 1 retry and none with 3. With 1 retry, best of 2 failed at most 0.1% and round robin none.
 - A retry stays with the version chosen first, so ordinary retries do not help against a broken v2. "Retry on the other version" sets `refresh_cluster_on_retry`. Envoy's API docs do not list weighted clusters for it, but `weighted_cluster_specifier.cc` in v1.40.2 supports them. It works both ways: with 5% to v2 and one of two v1 instances failing, v2 got about half of all calls.
 - The subset load balancer ignores datacenter weights unless `locality_weight_aware` is set.
+- "Use any instance if none fits" uses the subset load balancer's metadata fallback list, whose second entry is empty. The usual fallback policy helps only if no instance has the labels: with all of them ejected, calls failed. It stays within the version.
+- Instances that fail but are not ejected still fit a rule, and retries use the same rule. So with 5% to a broken remote datacenter, 5% of calls fail, with or without retries, unless ejection is on. Ejection in turn stops the remote calls until it ends.
+- Envoy uses one random number per request for the shares of routes, canary weights and mirroring. Shares of subset rules are in millionths and the others in hundredths, so they use different digits. With the same unit, the 5% would all go to the same version.
 - Service clusters have Envoy's panic mode off (`healthy_panic_threshold: 0`). With it, a chosen instance would still get requests after its ejection.
 - Envoy rejects regexes with a program size over 100. The sidecar bootstrap raises that to 2000 for the `dtab-local` routes and for long lists of canary users.
 - Calls to a version without ready instances fail. Envoy does not use the other version instead. Mirrored calls fail unnoticed.

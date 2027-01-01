@@ -14,6 +14,7 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
   const [edited, setEdited] = useState<string | null>(null)
   const dtab = edited ?? example(mesh)
   const [entry, setEntry] = useState('')
+  const [headers, setHeaders] = useState('')
   const [answer, setAnswer] = useState<Answer | null>(null)
   const [error, setError] = useState('')
   const [sending, setSending] = useState(false)
@@ -21,7 +22,7 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
   const send = async () => {
     setSending(true)
     try {
-      setAnswer(await sendRequest(entry, dtab))
+      setAnswer(await sendRequest(entry, dtab, headers))
       setError('')
     } catch (e) {
       setAnswer(null)
@@ -57,6 +58,17 @@ export function RequestPanel({ mesh }: { mesh: Mesh }) {
             placeholder="/s/orders => /i/orders-east-1; /s/inventory => /i/inventory-west-1"
             value={dtab}
             onChange={(e) => setEdited(e.target.value)}
+          />
+        </label>
+        <label>
+          <span>Headers</span>
+          <input
+            type="text"
+            className="mono"
+            spellCheck={false}
+            placeholder="x-tier=gold"
+            value={headers}
+            onChange={(e) => setHeaders(e.target.value.replaceAll(' ', ''))}
           />
         </label>
         <button type="submit" className="primary" disabled={sending}>

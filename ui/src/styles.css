@@ -552,10 +552,40 @@ summary {
   cursor: pointer;
 }
 
+.rule {
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 8px 8px 4px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+
+.rule-head,
+.properties {
+  display: flex;
+  gap: 4px;
+}
+
+.properties {
+  margin: 6px 0;
+}
+
+.properties input {
+  flex: 1;
+  min-width: 0;
+}
+
+.rule-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
 /* Single request */
 .request {
   display: grid;
-  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  grid-template-columns: auto auto minmax(0, 1fr) 190px auto;
   align-items: center;
   gap: 8px 14px;
   margin-bottom: 6px;
@@ -570,6 +600,10 @@ summary {
 
 .request input {
   width: 100%;
+}
+
+.path .tag {
+  margin-right: 4px;
 }
 
 .path {

@@ -120,9 +120,9 @@ func (a *app) call(w http.ResponseWriter, r *http.Request, deadline time.Time, s
 		return
 	}
 	req.Host = service // the sidecar routes on this
-	for _, name := range []string{"x-request-id", mesh.UserHeader, mesh.DtabHeader} {
-		if v := r.Header.Get(name); v != "" {
-			req.Header.Set(name, v)
+	for name, values := range r.Header {
+		if mesh.PassedOn(name) {
+			req.Header[name] = values
 		}
 	}
 

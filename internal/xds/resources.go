@@ -31,7 +31,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
-	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"tryxds/internal/mesh"
@@ -148,14 +147,9 @@ func outboundRoutes(s mesh.Settings) *route.RouteConfiguration {
 				dtabRoute(svc, mesh.IDPrefix(svc, mesh.V2), v2),
 				dtabRoute(svc, "", v1)) // also for IDs that don't exist, which then fail
 		}
-		if s.Canary.Service == svc && s.Canary.Users != "" {
-			a := action(svc)
-			a.ClusterSpecifier = &route.RouteAction_Cluster{Cluster: clusterName(svc, mesh.V2)}
-			routes = append(routes, &route.Route{Match: canaryUsers(s.Canary.Users), Action: &route.Route_Route{Route: a}})
-		}
-		a := action(svc)
-		sendTo(a, svc, s.Canary)
-		routes = append(routes, &route.Route{Match: matchAll(), Action: &route.Route_Route{Route: a}})
+		normal := func() []*route.Route { return versionRoutes(svc, s.Canary, action) }
+		routes = append(routes, subsetRoutes(svc, s.Subsets, action, normal)...)
+		routes = append(routes, normal()...)
 		rc.VirtualHosts = append(rc.VirtualHosts, &route.VirtualHost{
 			Name:    svc,
 			Domains: []string{svc},
@@ -163,6 +157,19 @@ func outboundRoutes(s mesh.Settings) *route.RouteConfiguration {
 		})
 	}
 	return rc
+}
+
+// versionRoutes choose the version by the canary settings. The last one matches everything.
+func versionRoutes(service string, c mesh.Canary, action func(string) *route.RouteAction) []*route.Route {
+	var out []*route.Route
+	if c.Service == service && c.Users != "" {
+		a := action(service)
+		a.ClusterSpecifier = &route.RouteAction_Cluster{Cluster: clusterName(service, mesh.V2)}
+		out = append(out, &route.Route{Match: canaryUsers(c.Users), Action: &route.Route_Route{Route: a}})
+	}
+	a := action(service)
+	sendTo(a, service, c)
+	return append(out, &route.Route{Match: matchAll(), Action: &route.Route_Route{Route: a}})
 }
 
 // canaryUsers matches requests of the users that always get V2.
@@ -289,7 +296,7 @@ func serviceCluster(name string, s mesh.Settings) *cluster.Cluster {
 		ConnectTimeout:       durationpb.New(time.Second),
 		ClusterDiscoveryType: &cluster.Cluster_Type{Type: cluster.Cluster_EDS},
 		EdsClusterConfig:     &cluster.Cluster_EdsClusterConfig{EdsConfig: eds},
-		LoadBalancingPolicy:  chosenInstanceOr(loadBalancingPolicy(s.LoadBalancing)),
+		LoadBalancingPolicy:  chosenInstanceOr(loadBalancingPolicy(s.LoadBalancing), subsetSelectors(s.Subsets)),
 		// Otherwise a chosen instance would still get requests after its ejection: it is the
 		// only one that can be used, and Envoy ignores health when too few are healthy.
 		CommonLbConfig: &cluster.Cluster_CommonLbConfig{HealthyPanicThreshold: &typev3.Percent{Value: 0}},
@@ -327,16 +334,17 @@ func retryBudget(percent uint32) *cluster.CircuitBreakers_Thresholds_RetryBudget
 }
 
 // chosenInstanceOr applies the policy to all endpoints, unless the request's metadata
-// chooses an instance. See dtab.go.
-func chosenInstanceOr(policy *cluster.LoadBalancingPolicy) *cluster.LoadBalancingPolicy {
+// chooses an instance, see dtab.go, or the route chooses a subset, see subsets.go.
+func chosenInstanceOr(policy *cluster.LoadBalancingPolicy, subsets []*subset.Subset_LbSubsetSelector) *cluster.LoadBalancingPolicy {
 	return onePolicy("subset", &subset.Subset{
 		FallbackPolicy: subset.Subset_ANY_ENDPOINT,
-		SubsetSelectors: []*subset.Subset_LbSubsetSelector{{
+		SubsetSelectors: append([]*subset.Subset_LbSubsetSelector{{
 			Keys:           []string{instanceLabel},
 			FallbackPolicy: subset.Subset_LbSubsetSelector_NO_FALLBACK,
-		}},
-		LocalityWeightAware: true, // or the weights for the local share are ignored
-		SubsetLbPolicy:      policy,
+		}}, subsets...),
+		MetadataFallbackPolicy: subset.Subset_FALLBACK_LIST, // see lbLabelsOrAny
+		LocalityWeightAware:    true,                        // or the weights for the local share are ignored
+		SubsetLbPolicy:         policy,
 	})
 }
 
@@ -411,9 +419,13 @@ func serviceEndpoints(service, version string, instances []mesh.Instance, caller
 		for _, i := range instances {
 			if i.Service == service && i.Version == version && i.DC == dc && i.Status == mesh.Ready {
 				e := lbEndpoint(i.IP, mesh.InboundPort)
-				e.Metadata = &core.Metadata{FilterMetadata: map[string]*structpb.Struct{
-					lbMetadata: {Fields: map[string]*structpb.Value{instanceLabel: structpb.NewStringValue(i.ID)}},
-				}}
+				labels := i.AllProperties()
+				labels[instanceLabel] = i.ID
+				labels[mesh.PropertyLocation] = mesh.Remote
+				if dc == callerDC {
+					labels[mesh.PropertyLocation] = mesh.Local
+				}
+				e.Metadata = lbLabels(labels)
 				group.LbEndpoints = append(group.LbEndpoints, e)
 			}
 		}

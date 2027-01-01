@@ -17,6 +17,9 @@ import (
 // users is how many different users the requests claim to be for.
 const users = 100
 
+// goldUsers is how many of them have the gold tier.
+const goldUsers = 20
+
 // Run sends requests through the whole service chain, entering at a random
 // frontend's sidecar, at the rate in the current settings. Taking turns instead would
 // keep all round robin load balancers in step, so that one frontend's requests always
@@ -71,9 +74,10 @@ type Answer struct {
 	Body   string  `json:"body"` // JSON if an app answered, text if a sidecar did
 }
 
-// Send makes one request like those of Run, with an optional dtab-local header. It
+// Send makes one request like those of Run, with an optional dtab-local header and the
+// given other headers, instead of those about the user. It
 // enters at the given instance, or at a random one if that is empty.
-func Send(ctx context.Context, st mesh.State, entry, dtab string) (Answer, error) {
+func Send(ctx context.Context, st mesh.State, entry, dtab string, headers map[string]string) (Answer, error) {
 	ready := entries(st)
 	if entry != "" {
 		ready = slices.DeleteFunc(ready, func(i mesh.Instance) bool { return i.ID != entry })
@@ -89,6 +93,9 @@ func Send(ctx context.Context, st mesh.State, entry, dtab string) (Answer, error
 	}
 	if dtab != "" {
 		req.Header.Set(mesh.DtabHeader, dtab)
+	}
+	for name, value := range headers {
+		req.Header.Set(name, value)
 	}
 	start := time.Now()
 	res, err := http.DefaultClient.Do(req)
@@ -122,7 +129,12 @@ func succeeds(ctx context.Context, client *http.Client, url string) bool {
 	if err != nil {
 		return false
 	}
-	req.Header.Set(mesh.UserHeader, fmt.Sprintf("user-%d", rand.IntN(users)))
+	user, tier := rand.IntN(users), "free"
+	if user < goldUsers {
+		tier = "gold"
+	}
+	req.Header.Set(mesh.UserHeader, fmt.Sprintf("user-%d", user))
+	req.Header.Set(mesh.TierHeader, tier)
 	res, err := client.Do(req)
 	if err != nil {
 		return false

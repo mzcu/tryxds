@@ -23,7 +23,8 @@ import (
 const (
 	toMetadataFilter = "envoy.filters.http.header_to_metadata"
 	lbMetadata       = "envoy.lb" // where load balancers look for labels
-	instanceLabel    = "instance"
+	// Not mesh.PropertyInstance, as calls fail without a match here, whatever subset rules say.
+	instanceLabel = "dtab-instance"
 )
 
 // dtabErrors are the routes that answer requests with an unusable header.

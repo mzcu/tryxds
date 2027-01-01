@@ -48,7 +48,21 @@ export interface Canary {
   switchOnRetry: boolean
 }
 
+/** Properties and headers are lists such as "tier=gold,rack=a1". */
+export interface SubsetRule {
+  service: string
+  properties: string
+  headers: string
+  percent: number
+}
+
+export interface Subsets {
+  rules: SubsetRule[]
+  fallback: boolean
+}
+
 export interface Settings {
+  subsets: Subsets
   canary: Canary
   loadBalancing: LoadBalancing
   retries: Retries
@@ -88,6 +102,8 @@ export interface Instance {
   status: 'starting' | 'ready' | 'stopping'
   faults: Faults
   overridden: boolean
+  properties: string
+  allProperties: Record<string, string>
   telemetry: Telemetry | null
 }
 
@@ -210,11 +226,15 @@ export const removeInstance = (id: string) => request('DELETE', `/instances/${id
 export const putFaults = (id: string, f: Faults) => request('PUT', `/instances/${id}/faults`, f)
 export const deleteFaults = (id: string) => request('DELETE', `/instances/${id}/faults`)
 
+export const putProperties = (id: string, properties: string) =>
+  request('PUT', `/instances/${id}/properties`, { properties })
+
 export const getIncident = () => request<Incident>('GET', '/incident')
 export const startIncident = (protection: Protection) => request<Incident>('POST', '/incident', { protection })
 export const stopIncident = () => request<Incident>('DELETE', '/incident')
 
-export const sendRequest = (entry: string, dtab: string) => request<Answer>('POST', '/requests', { entry, dtab })
+export const sendRequest = (entry: string, dtab: string, headers: string) =>
+  request<Answer>('POST', '/requests', { entry, dtab, headers })
 
 export const getXds = () => request<Xds>('GET', '/xds')
 export const getUpdate = (id: number) => request<Resource[]>('GET', `/xds/updates/${id}`)

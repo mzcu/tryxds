@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -75,6 +76,73 @@ type Instance struct {
 	Version string `json:"version"`
 	IP      string `json:"ip"`
 	Status  Status `json:"status"`
+	// Properties are the instance's own, in the format of ParseProperties.
+	Properties string `json:"properties"`
+}
+
+// Properties every instance has.
+const (
+	PropertyInstance = "instance"
+	PropertyDC       = "dc"
+	PropertyVersion  = "version"
+	// PropertyLocation depends on the caller: Local in its datacenter, otherwise Remote.
+	PropertyLocation = "location"
+)
+
+const (
+	Local  = "local"
+	Remote = "remote"
+)
+
+// AllProperties are the instance's own and the ones every instance has, without the one
+// that depends on the caller.
+func (i Instance) AllProperties() map[string]string {
+	p, _ := ParseProperties(i.Properties) // checked when they were set
+	p[PropertyInstance], p[PropertyDC], p[PropertyVersion] = i.ID, i.DC, i.Version
+	return p
+}
+
+var property = regexp.MustCompile(`^([a-z][\w-]*)=([\w.-]+)$`)
+
+// ParseProperties reads a list such as "tier=gold,rack=a1". It is never nil.
+func ParseProperties(list string) (map[string]string, error) {
+	out := map[string]string{}
+	if list == "" {
+		return out, nil
+	}
+	if len(list) > 500 {
+		return out, fmt.Errorf("properties must be at most 500 characters")
+	}
+	for item := range strings.SplitSeq(list, ",") {
+		m := property.FindStringSubmatch(item)
+		if m == nil {
+			return out, fmt.Errorf("%q must look like name=value, with a comma between several", item)
+		}
+		if _, twice := out[m[1]]; twice {
+			return out, fmt.Errorf("%s is there twice", m[1])
+		}
+		out[m[1]] = m[2]
+	}
+	return out, nil
+}
+
+// ParseHeaders reads a list of headers in the format of ParseProperties. Apps pass only
+// headers starting with x- on, so others would not reach all services.
+func ParseHeaders(list string) (map[string]string, error) {
+	h, err := ParseProperties(list)
+	for name := range h {
+		if !PassedOn(name) {
+			return h, fmt.Errorf("header %q must start with x-, but not with x-envoy- or x-forwarded-", name)
+		}
+	}
+	return h, err
+}
+
+// PassedOn reports whether apps copy a header of a request to the calls they make for it.
+func PassedOn(header string) bool {
+	h := strings.ToLower(header)
+	return h == DtabHeader ||
+		strings.HasPrefix(h, "x-") && !strings.HasPrefix(h, "x-envoy-") && !strings.HasPrefix(h, "x-forwarded-")
 }
 
 // compare orders instances by datacenter, service and number.
@@ -142,6 +210,9 @@ const DtabHeader = "dtab-local"
 
 // UserHeader carries the user a request is for, which RingHash goes by.
 const UserHeader = "x-user"
+
+// TierHeader is on all generated requests: "gold" for some users, "free" for the others.
+const TierHeader = "x-tier"
 
 // Headers about the time a caller waits, in milliseconds. Envoy defines both.
 const (
@@ -308,6 +379,61 @@ func (c Canary) Validate() error {
 	return nil
 }
 
+// Subsets send calls only to instances with certain properties.
+type Subsets struct {
+	Rules []SubsetRule `json:"rules"` // the first that fits a request counts
+	// Fallback uses any instance if none has the properties, or all that do are ejected.
+	// Otherwise the call fails.
+	Fallback bool `json:"fallback"`
+}
+
+type SubsetRule struct {
+	Service string `json:"service"` // the one called
+	// Properties an instance must have, all of them. See ParseProperties.
+	Properties string `json:"properties"`
+	// Headers a request must have for the rule to apply. Empty is all requests.
+	Headers string `json:"headers"`
+	// Percent is the share of these requests that the rule applies to. The others go on to
+	// the next rule.
+	Percent uint32 `json:"percent"`
+}
+
+func (s Subsets) Validate() error {
+	if len(s.Rules) > 20 {
+		return fmt.Errorf("at most 20 subset rules")
+	}
+	for n, r := range s.Rules {
+		if err := r.validate(); err != nil {
+			return fmt.Errorf("subset rule %d: %w", n+1, err)
+		}
+	}
+	return nil
+}
+
+func (r SubsetRule) validate() error {
+	if !slices.Contains(Services[1:], r.Service) { // nothing in the mesh calls the first
+		return fmt.Errorf("no calls to service %q", r.Service)
+	}
+	p, err := ParseProperties(r.Properties)
+	if err != nil {
+		return err
+	}
+	if len(p) == 0 {
+		return fmt.Errorf("needs a property")
+	}
+	if v, ok := p[PropertyVersion]; ok && !slices.Contains(Versions(r.Service), v) {
+		return fmt.Errorf("%s has no version %q", r.Service, v)
+	}
+	if l, ok := p[PropertyLocation]; ok && l != Local && l != Remote {
+		return fmt.Errorf("location must be %s or %s", Local, Remote)
+	}
+	if r.Percent < 1 || r.Percent > 100 {
+		return fmt.Errorf("percent must be between 1 and 100")
+	}
+	_, err = ParseHeaders(r.Headers)
+	return err
+}
+
 // Settings apply to the whole mesh.
 type Settings struct {
 	DeadlineMs uint32 `json:"deadlineMs"` // 0 disables the deadline
@@ -321,6 +447,7 @@ type Settings struct {
 	Ejection      Ejection      `json:"ejection"`
 	Limits        Limits        `json:"limits"`
 	Canary        Canary        `json:"canary"`
+	Subsets       Subsets       `json:"subsets"`
 	Work          Work          `json:"work"`
 	Faults        Faults        `json:"faults"`
 }
@@ -332,7 +459,7 @@ func (s Settings) Validate() error {
 	if s.TrafficRPS > 200 {
 		return fmt.Errorf("trafficRps must be at most 200")
 	}
-	return cmp.Or(s.LoadBalancing.Validate(), s.Retries.Validate(), s.Ejection.Validate(), s.Limits.Validate(), s.Canary.Validate(), s.Work.Validate(), s.Faults.Validate())
+	return cmp.Or(s.LoadBalancing.Validate(), s.Retries.Validate(), s.Ejection.Validate(), s.Limits.Validate(), s.Canary.Validate(), s.Subsets.Validate(), s.Work.Validate(), s.Faults.Validate())
 }
 
 // DefaultSettings are the settings at startup. The limits are Envoy's defaults.
@@ -344,6 +471,7 @@ func DefaultSettings() Settings {
 		Ejection:      Ejection{Seconds: 15},
 		Limits:        Limits{Requests: 1024, Retries: 3},
 		Canary:        Canary{Percent: 5},
+		Subsets:       Subsets{Rules: []SubsetRule{}},
 		Work:          Work{MedianMs: 40, P99Ms: 150, Workers: 4, Queue: 100},
 		Faults:        Faults{AbortStatus: 503},
 	}
@@ -419,6 +547,27 @@ func (s *Store) SetStatus(id string, from, to Status) error {
 	})
 }
 
+// SetProperties replaces an instance's own properties.
+func (s *Store) SetProperties(id, properties string) error {
+	p, err := ParseProperties(properties)
+	if err != nil {
+		return err
+	}
+	for _, name := range []string{PropertyInstance, PropertyDC, PropertyVersion, PropertyLocation} {
+		if _, ok := p[name]; ok {
+			return fmt.Errorf("%s is set for every instance and can't be changed", name)
+		}
+	}
+	return s.update(func(st *State) error {
+		n := slices.IndexFunc(st.Instances, func(i Instance) bool { return i.ID == id })
+		if n < 0 {
+			return fmt.Errorf("no instance %q", id)
+		}
+		st.Instances[n].Properties = properties
+		return nil
+	})
+}
+
 func (s *Store) RemoveInstance(id string) {
 	_ = s.update(func(st *State) error {
 		st.Instances = slices.DeleteFunc(st.Instances, func(i Instance) bool { return i.ID == id })
@@ -439,6 +588,9 @@ func (s *Store) ResetSettings() {
 func (s *Store) SetSettings(v Settings) error {
 	if err := v.Validate(); err != nil {
 		return err
+	}
+	if v.Subsets.Rules == nil {
+		v.Subsets.Rules = []SubsetRule{} // not null in JSON
 	}
 	return s.update(func(st *State) error {
 		st.Settings = v

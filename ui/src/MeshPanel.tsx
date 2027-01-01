@@ -8,8 +8,10 @@ import {
   type LoadBalancing,
   type Mesh,
   type Settings,
+  type Subsets,
   type Work,
 } from './api'
+import { SubsetFields } from './SubsetFields'
 import { Checkbox, FaultFields, Form, NumberField, Section, useDraft } from './Form'
 
 const ALGORITHMS: Record<Algorithm, string> = {
@@ -115,6 +117,10 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
               <p className="hint">New instances start with few requests.</p>
             </>
           )}
+        </Section>
+
+        <Section title="Subsets" summary={subsetSummary(value.subsets)}>
+          <SubsetFields mesh={mesh} value={value.subsets} onChange={(subsets) => edit({ subsets })} />
         </Section>
 
         <Section
@@ -340,6 +346,10 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
       </Form>
     </section>
   )
+}
+
+function subsetSummary({ rules }: Subsets) {
+  return rules.length === 0 ? 'off' : rules.length === 1 ? '1 rule' : `${rules.length} rules`
 }
 
 function lbSummary(lb: LoadBalancing) {

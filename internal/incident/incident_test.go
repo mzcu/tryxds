@@ -1,6 +1,7 @@
 package incident
 
 import (
+	"reflect"
 	"testing"
 	"time"
 
@@ -115,7 +116,7 @@ func TestStopRestoresSettings(t *testing.T) {
 		t.Error("started twice")
 	}
 	r.Stop()
-	if store.State().Settings != mine || r.Busy() || r.View().Runs[0].State != Stopped {
+	if !reflect.DeepEqual(store.State().Settings, mine) || r.Busy() || r.View().Runs[0].State != Stopped {
 		t.Errorf("after stop: %+v, %+v", store.State().Settings, r.View().Runs[0])
 	}
 }
