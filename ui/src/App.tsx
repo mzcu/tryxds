@@ -1,18 +1,21 @@
-import { getMesh, type Mesh } from './api'
+import { getIncident, getMesh, type Mesh } from './api'
 import { ConfigPage } from './ConfigPage'
 import { useRoute, usePoll } from './hooks'
+import { IncidentPage, IncidentStatus } from './IncidentPage'
 import { MeshPage } from './MeshPage'
 import { useHistory } from './Summary'
 import { XdsPage } from './XdsPage'
 
 const PAGES = [
   { page: '', title: 'Mesh' },
+  { page: 'incident', title: 'Retry storm' },
   { page: 'xds', title: 'xDS updates' },
   { page: 'config', title: 'Config dumps' },
 ]
 
 export function App() {
   const { data: mesh, setData: setMesh, offline } = usePoll(getMesh)
+  const { data: incident, setData: setIncident } = usePoll(getIncident)
   const history = useHistory(mesh)
   const route = useRoute()
   return (
@@ -34,6 +37,7 @@ export function App() {
             </a>
           ))}
         </nav>
+        {incident && <IncidentStatus incident={incident} />}
         {offline ? (
           <div className="status alert">▲ Control plane unreachable{mesh && ', showing last known state'}</div>
         ) : (
@@ -41,6 +45,7 @@ export function App() {
         )}
       </header>
       {mesh && route.page === '' && <MeshPage mesh={mesh} history={history} onUpdate={setMesh} />}
+      {incident && route.page === 'incident' && <IncidentPage incident={incident} onUpdate={setIncident} />}
       {mesh && route.page === 'xds' && <XdsPage instances={mesh.instances} selectedId={route.instance} />}
       {mesh && route.page === 'config' && <ConfigPage instances={mesh.instances} selectedId={route.instance} />}
     </>

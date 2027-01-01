@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"tryxds/internal/incident"
 	"tryxds/internal/mesh"
 	"tryxds/internal/telemetry"
 	"tryxds/internal/traffic"
@@ -42,6 +43,7 @@ type Fleet interface {
 type handler struct {
 	fleet     Fleet
 	store     *mesh.Store
+	incidents *incident.Runner
 	collector *telemetry.Collector
 	history   *xds.History
 }
@@ -63,7 +65,14 @@ type xdsView struct {
 //	PUT    /api/instances/{id}/faults  mesh.Faults, overriding the mesh-wide ones
 //	DELETE /api/instances/{id}/faults  back to the mesh-wide ones
 //
-// All of these return the resulting mesh. To send a single request through it:
+// All of these return the resulting mesh. Changes get 409 while an incident is running,
+// see package incident:
+//
+//	GET    /api/incident  incident.View
+//	POST   /api/incident  {protection}, starts a run; returns the same
+//	DELETE /api/incident  stops it; returns the same
+//
+// To send a single request through it:
 //
 //	POST /api/requests  {entry, dtab}, both optional; returns traffic.Answer
 //
@@ -72,17 +81,20 @@ type xdsView struct {
 //	GET /api/xds                         state per sidecar, and recent updates
 //	GET /api/xds/updates/{id}            resources in an update, before and after
 //	GET /api/instances/{id}/config_dump  what the sidecar runs, as Envoy reports it
-func New(fleet Fleet, store *mesh.Store, collector *telemetry.Collector, history *xds.History, uiDir string) http.Handler {
-	h := handler{fleet, store, collector, history}
+func New(fleet Fleet, store *mesh.Store, incidents *incident.Runner, collector *telemetry.Collector, history *xds.History, uiDir string) http.Handler {
+	h := handler{fleet, store, incidents, collector, history}
 	mux := http.NewServeMux()
 	mux.Handle("GET /", http.FileServer(http.Dir(uiDir)))
 	mux.HandleFunc("GET /api/mesh", h.getMesh)
-	mux.HandleFunc("PUT /api/settings", h.putSettings)
-	mux.HandleFunc("DELETE /api/settings", h.deleteSettings)
-	mux.HandleFunc("POST /api/instances", h.postInstance)
-	mux.HandleFunc("DELETE /api/instances/{id}", h.deleteInstance)
-	mux.HandleFunc("PUT /api/instances/{id}/faults", h.putFaults)
-	mux.HandleFunc("DELETE /api/instances/{id}/faults", h.deleteFaults)
+	mux.HandleFunc("PUT /api/settings", h.change(h.putSettings))
+	mux.HandleFunc("DELETE /api/settings", h.change(h.deleteSettings))
+	mux.HandleFunc("POST /api/instances", h.change(h.postInstance))
+	mux.HandleFunc("DELETE /api/instances/{id}", h.change(h.deleteInstance))
+	mux.HandleFunc("PUT /api/instances/{id}/faults", h.change(h.putFaults))
+	mux.HandleFunc("DELETE /api/instances/{id}/faults", h.change(h.deleteFaults))
+	mux.HandleFunc("GET /api/incident", h.getIncident)
+	mux.HandleFunc("POST /api/incident", h.postIncident)
+	mux.HandleFunc("DELETE /api/incident", h.deleteIncident)
 	mux.HandleFunc("POST /api/requests", h.postRequest)
 	mux.HandleFunc("GET /api/xds", h.getXDS)
 	mux.HandleFunc("GET /api/xds/updates/{id}", h.getUpdate)
@@ -113,6 +125,38 @@ func (h handler) getMesh(w http.ResponseWriter, _ *http.Request) {
 		view.Instances = append(view.Instances, v)
 	}
 	writeJSON(w, view)
+}
+
+// change wraps handlers that change the mesh, which would spoil a running incident.
+func (h handler) change(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.incidents.Busy() {
+			http.Error(w, "an incident is running, stop it to change the mesh", http.StatusConflict)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (h handler) getIncident(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, h.incidents.View())
+}
+
+func (h handler) postIncident(w http.ResponseWriter, r *http.Request) {
+	var req struct{ Protection incident.Protection }
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := h.incidents.Start(req.Protection); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+	h.getIncident(w, r)
+}
+
+func (h handler) deleteIncident(w http.ResponseWriter, r *http.Request) {
+	h.incidents.Stop()
+	h.getIncident(w, r)
 }
 
 func (h handler) postRequest(w http.ResponseWriter, r *http.Request) {

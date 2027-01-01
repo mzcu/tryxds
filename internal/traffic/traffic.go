@@ -20,8 +20,9 @@ const users = 100
 // Run sends requests through the whole service chain, entering at a random
 // frontend's sidecar, at the rate in the current settings. Taking turns instead would
 // keep all round robin load balancers in step, so that one frontend's requests always
-// end up at the same instances. It blocks until ctx is done.
-func Run(ctx context.Context, state func() mesh.State) {
+// end up at the same instances. Arrivals are random too, as from independent users, so
+// that there are short bursts. It reports every outcome, and blocks until ctx is done.
+func Run(ctx context.Context, state func() mesh.State, report func(Outcome)) {
 	client := &http.Client{
 		Timeout:   60 * time.Second,
 		Transport: &http.Transport{MaxIdleConnsPerHost: 200},
@@ -30,10 +31,10 @@ func Run(ctx context.Context, state func() mesh.State) {
 	for {
 		st := state()
 		entry := entries(st)
-		wait := time.Second // idle: check again for traffic to send
+		wait := 100 * time.Millisecond // idle: check again for traffic to send
 		if st.Settings.TrafficRPS > 0 && len(entry) > 0 {
-			wait = time.Second / time.Duration(st.Settings.TrafficRPS)
-			go get(ctx, client, chainURL(entry[rand.IntN(len(entry))]))
+			wait = time.Duration(rand.ExpFloat64() * float64(time.Second) / float64(st.Settings.TrafficRPS))
+			go func() { report(get(ctx, client, chainURL(entry[rand.IntN(len(entry))]))) }()
 		}
 		// Schedule from the previous due time, so that late wakeups don't lower the rate.
 		if next = next.Add(wait); time.Since(next) > time.Second {
@@ -102,17 +103,31 @@ func Send(ctx context.Context, st mesh.State, entry, dtab string) (Answer, error
 	return Answer{res.StatusCode, float64(time.Since(start).Microseconds()) / 1000, string(body)}, nil
 }
 
-// get ignores the outcome: sidecars report it.
-func get(ctx context.Context, client *http.Client, url string) {
+// Outcome is what a generated request looked like to the user sending it.
+type Outcome struct {
+	SentAt time.Time
+	Took   time.Duration
+	OK     bool
+}
+
+func get(ctx context.Context, client *http.Client, url string) Outcome {
+	o := Outcome{SentAt: time.Now()}
+	o.OK = succeeds(ctx, client, url)
+	o.Took = time.Since(o.SentAt)
+	return o
+}
+
+func succeeds(ctx context.Context, client *http.Client, url string) bool {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return
+		return false
 	}
 	req.Header.Set(mesh.UserHeader, fmt.Sprintf("user-%d", rand.IntN(users)))
 	res, err := client.Do(req)
 	if err != nil {
-		return
+		return false
 	}
 	defer res.Body.Close()
-	_, _ = io.Copy(io.Discard, res.Body)
+	_, err = io.Copy(io.Discard, res.Body)
+	return err == nil && res.StatusCode == http.StatusOK
 }

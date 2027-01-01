@@ -258,6 +258,7 @@ func serviceCluster(name string, s mesh.Settings) *cluster.Cluster {
 		CircuitBreakers: &cluster.CircuitBreakers{Thresholds: []*cluster.CircuitBreakers_Thresholds{{
 			MaxRequests: wrapperspb.UInt32(s.Limits.Requests),
 			MaxRetries:  wrapperspb.UInt32(s.Limits.Retries),
+			RetryBudget: retryBudget(s.Limits.RetryBudgetPercent),
 		}}},
 	}
 	if s.Ejection.Failures > 0 {
@@ -272,6 +273,19 @@ func serviceCluster(name string, s mesh.Settings) *cluster.Cluster {
 		}
 	}
 	return c
+}
+
+// retryBudget returns nil for 0, which leaves the fixed limit in effect.
+func retryBudget(percent uint32) *cluster.CircuitBreakers_Thresholds_RetryBudget {
+	if percent == 0 {
+		return nil
+	}
+	return &cluster.CircuitBreakers_Thresholds_RetryBudget{
+		BudgetPercent: &typev3.Percent{Value: float64(percent)},
+		// Envoy's default of 3 is more than the budget of a sidecar with as little traffic
+		// as here, so the percentage would never matter.
+		MinRetryConcurrency: wrapperspb.UInt32(1),
+	}
 }
 
 // chosenInstanceOr applies the policy to all endpoints, unless the request's metadata

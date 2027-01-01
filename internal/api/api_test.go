@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"tryxds/internal/incident"
 	"tryxds/internal/mesh"
 	"tryxds/internal/telemetry"
 	"tryxds/internal/xds"
@@ -16,7 +17,7 @@ func TestFaultOverrideLifecycle(t *testing.T) {
 	published := 0
 	store := mesh.NewStore(func(mesh.State) { published++ })
 	store.AddInstance(mesh.Instance{ID: "orders-east-1", Service: "orders", DC: "east"})
-	h := New(nil, store, telemetry.NewCollector(func() []mesh.Instance { return nil }), xds.NewServer().History, t.TempDir())
+	h := New(nil, store, incident.NewRunner(t.Context(), store), telemetry.NewCollector(func() []mesh.Instance { return nil }), xds.NewServer().History, t.TempDir())
 
 	call := func(method, path, body string) (int, meshView) {
 		t.Helper()

@@ -842,6 +842,120 @@ g:hover > .edge {
   margin-right: 3px;
 }
 
+/* Incident */
+main.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.incident-intro {
+  display: grid;
+  gap: 8px;
+  max-width: 820px;
+}
+
+.incident-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.incident-form label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.charts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.chart-body {
+  position: relative;
+}
+
+.chart svg {
+  display: block;
+}
+
+/* One colour for each protection, in the charts and their legend. */
+.unlimited {
+  --series: light-dark(#257de0, #338ced);
+}
+
+.fixed_limit {
+  --series: light-dark(#f47230, #e76624);
+}
+
+.budget {
+  --series: light-dark(#00b894, #00a888);
+}
+
+.no_retries {
+  --series: light-dark(#f2a600, #d28e05);
+}
+
+.app_stops {
+  --series: light-dark(#ee7fac, #e24d8b);
+}
+
+.key {
+  display: inline-block;
+  width: 14px;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--series);
+  vertical-align: middle;
+}
+
+.comparison .check {
+  min-height: 0;
+}
+
+path.series {
+  fill: none;
+  stroke: var(--series);
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+circle.series {
+  fill: var(--series);
+  stroke: var(--surface);
+  stroke-width: 2;
+}
+
+.grid {
+  stroke: var(--border);
+}
+
+.limit {
+  stroke: var(--text-2);
+  stroke-dasharray: 4 3;
+}
+
+.crosshair {
+  stroke: var(--border-strong);
+}
+
+.axis {
+  fill: var(--text-2);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.axis.halo {
+  stroke: var(--surface);
+  stroke-width: 4;
+  paint-order: stroke;
+}
+
+.slow-phase {
+  fill: var(--hover);
+}
+
 /* Configuration */
 .code {
   display: grid;
@@ -960,6 +1074,10 @@ g:hover > .edge {
   aside {
     border-left: 0;
     border-top: 1px solid var(--border);
+  }
+
+  .charts {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .panel.fill > .scroll {
