@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"tryxds/internal/mesh"
-	"tryxds/internal/telemetry"
 )
 
 // reply identifies who answered, and who answered them.
@@ -35,6 +34,7 @@ type app struct {
 	self                       reply
 	sidecar                    *http.Client
 	requests, errors, inFlight atomic.Int64
+	work                       pool
 }
 
 func main() {
@@ -46,7 +46,7 @@ func main() {
 	mux := http.NewServeMux()
 	// Answered directly.
 	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) { a.respond(w, 200, a.self) })
-	mux.HandleFunc("GET /work", a.work)
+	mux.HandleFunc("GET /work", a.sleep)
 	// Answered after calling other services.
 	mux.HandleFunc("GET /call/{service}", func(w http.ResponseWriter, r *http.Request) {
 		a.call(w, r, r.PathValue("service"), "/hello")
@@ -55,13 +55,16 @@ func main() {
 
 	go func() {
 		addr := fmt.Sprintf(":%d", mesh.TelemetryPort)
-		log.Fatal(http.ListenAndServe(addr, http.HandlerFunc(a.telemetry)))
+		control := http.NewServeMux()
+		control.HandleFunc("GET /{$}", a.telemetry)
+		control.HandleFunc("PUT "+mesh.WorkPath, a.setWork)
+		log.Fatal(http.ListenAndServe(addr, control))
 	}()
 	log.Fatal(http.ListenAndServe(fmt.Sprintf("127.0.0.1:%d", mesh.AppPort), a.count(mux)))
 }
 
-// work takes ?ms= milliseconds, or a few by default.
-func (a *app) work(w http.ResponseWriter, r *http.Request) {
+// sleep takes ?ms= milliseconds, or a few by default.
+func (a *app) sleep(w http.ResponseWriter, r *http.Request) {
 	ms, err := strconv.Atoi(r.FormValue("ms"))
 	if err != nil || ms < 0 {
 		ms = 5 + rand.IntN(15)
@@ -70,9 +73,17 @@ func (a *app) work(w http.ResponseWriter, r *http.Request) {
 	a.respond(w, 200, a.self)
 }
 
-// chain works a little, then calls the first service in ?via= with the rest of the list.
+// chain works a little, or as mesh.Work says, then calls the first service in ?via= with
+// the rest of the list.
 func (a *app) chain(w http.ResponseWriter, r *http.Request) {
-	simulateWork(r.Context(), time.Duration(5+rand.IntN(15))*time.Millisecond)
+	if limited, done := a.work.do(r.Context()); !limited {
+		simulateWork(r.Context(), time.Duration(5+rand.IntN(15))*time.Millisecond)
+	} else if !done {
+		out := a.self
+		out.Error = "overloaded: too many requests are waiting"
+		a.respond(w, 503, out)
+		return
+	}
 	next, rest, _ := strings.Cut(r.FormValue("via"), ",")
 	if next == "" {
 		a.respond(w, 200, a.self)
@@ -142,16 +153,25 @@ func (a *app) count(next http.Handler) http.Handler {
 	})
 }
 
+func (a *app) setWork(w http.ResponseWriter, r *http.Request) {
+	var work mesh.Work
+	if err := json.NewDecoder(r.Body).Decode(&work); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	a.work.set(work)
+}
+
 func (a *app) telemetry(w http.ResponseWriter, _ *http.Request) {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
-	_ = json.NewEncoder(w).Encode(telemetry.AppCounters{
-		Requests:   a.requests.Load(),
-		Errors:     a.errors.Load(),
-		InFlight:   a.inFlight.Load(),
-		Goroutines: runtime.NumGoroutine(),
-		HeapBytes:  m.HeapAlloc,
-	})
+	c := a.work.counters()
+	c.Requests = a.requests.Load()
+	c.Errors = a.errors.Load()
+	c.InFlight = a.inFlight.Load()
+	c.Goroutines = runtime.NumGoroutine()
+	c.HeapBytes = m.HeapAlloc
+	_ = json.NewEncoder(w).Encode(c)
 }
 
 func simulateWork(ctx context.Context, d time.Duration) {

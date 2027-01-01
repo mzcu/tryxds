@@ -4,9 +4,11 @@ import {
   type Algorithm,
   type Canary,
   type Faults,
+  type Limits,
   type LoadBalancing,
   type Mesh,
   type Settings,
+  type Work,
 } from './api'
 import { Checkbox, FaultFields, Form, NumberField, Section, useDraft } from './Form'
 
@@ -26,11 +28,11 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
   const edit = (change: Partial<Settings>) => draft.edit({ ...value, ...change })
   /** Edits one field of a group of settings. */
   const editIn =
-    <G extends 'loadBalancing' | 'retries' | 'ejection' | 'limits' | 'canary'>(group: G, field: keyof Settings[G]) =>
+    <G extends 'loadBalancing' | 'retries' | 'ejection' | 'limits' | 'canary' | 'work'>(group: G, field: keyof Settings[G]) =>
     (v: number | string | boolean) =>
       edit({ [group]: { ...value[group], [field]: v } })
 
-  const { loadBalancing: lb, retries, ejection, limits, canary } = value
+  const { loadBalancing: lb, retries, ejection, limits, canary, work } = value
   const hasV2 = mesh.instances.some((i) => i.service === canary.service && i.version === 'v2' && i.status === 'ready')
   return (
     <section className="panel mesh-panel">
@@ -179,7 +181,7 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
           </p>
         </Section>
 
-        <Section title="Limits" summary={`${limits.requests} requests, ${limits.retries} retries`}>
+        <Section title="Limits" summary={limitsSummary(limits)}>
           <NumberField
             label="Requests at a time"
             min={1}
@@ -188,11 +190,23 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
             onChange={editIn('limits', 'requests')}
           />
           <NumberField
-            label="Retries at a time"
-            max={10000}
-            value={limits.retries}
-            onChange={editIn('limits', 'retries')}
+            label="Retry budget"
+            note="0 = fixed limit"
+            unit="%"
+            max={100}
+            value={limits.retryBudgetPercent}
+            onChange={editIn('limits', 'retryBudgetPercent')}
           />
+          {limits.retryBudgetPercent === 0 ? (
+            <NumberField
+              label="Retries at a time"
+              max={10000}
+              value={limits.retries}
+              onChange={editIn('limits', 'retries')}
+            />
+          ) : (
+            <p className="hint">Retries may be this share of the requests in progress, and always at least one.</p>
+          )}
           <p className="hint">From one instance to one version of a service. Calls over a limit fail at once.</p>
         </Section>
 
@@ -260,6 +274,59 @@ export function MeshPanel({ mesh, onUpdate }: { mesh: Mesh; onUpdate: (m: Mesh) 
           )}
         </Section>
 
+        <Section title="Capacity" summary={workSummary(work)}>
+          <label className="field choice">
+            <span>Limit the work of</span>
+            <select value={work.service} onChange={(e) => editIn('work', 'service')(e.target.value)}>
+              <option value="">No service</option>
+              {mesh.services.map((s) => (
+                <option key={s}>{s}</option>
+              ))}
+            </select>
+          </label>
+          {work.service && (
+            <>
+              <NumberField
+                label="Work, median"
+                unit="ms"
+                min={1}
+                max={10000}
+                value={work.medianMs}
+                onChange={editIn('work', 'medianMs')}
+              />
+              <NumberField
+                label="Work, p99"
+                unit="ms"
+                min={1}
+                max={10000}
+                value={work.p99Ms}
+                onChange={editIn('work', 'p99Ms')}
+              />
+              <NumberField
+                label="Workers per instance"
+                min={1}
+                max={1000}
+                value={work.workers}
+                onChange={editIn('work', 'workers')}
+              />
+              <NumberField
+                label="Requests waiting"
+                max={10000}
+                value={work.queue}
+                onChange={editIn('work', 'queue')}
+              />
+              <p className="hint">
+                When more are waiting, an instance answers 503.
+              </p>
+              <Checkbox
+                label="Stop when the caller gives up"
+                checked={work.stopsWhenCancelled}
+                onChange={editIn('work', 'stopsWhenCancelled')}
+              />
+            </>
+          )}
+        </Section>
+
         <Section title="Faults at every instance" summary={faultSummary(value.faults)}>
           <FaultFields value={value.faults} onChange={(faults) => edit({ faults })} />
         </Section>
@@ -279,6 +346,15 @@ function canarySummary(c: Canary) {
   if (!c.service) return 'off'
   const users = c.users ? `, ${c.users.split(',').length} users` : ''
   return `${c.mirror ? 'copy ' : ''}${c.percent}% to ${c.service} v2${users}`
+}
+
+function limitsSummary(l: Limits) {
+  const retries = l.retryBudgetPercent ? `${l.retryBudgetPercent}% retries` : `${l.retries} retries`
+  return `${l.requests} requests, ${retries}`
+}
+
+function workSummary(w: Work) {
+  return w.service ? `${w.service}, ${w.workers} workers` : 'no limit'
 }
 
 function faultSummary(f: Faults) {

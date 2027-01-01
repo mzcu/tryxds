@@ -17,8 +17,10 @@ import (
 	"github.com/moby/moby/client"
 
 	"tryxds/internal/api"
+	"tryxds/internal/apps"
 	"tryxds/internal/docker"
 	"tryxds/internal/fleet"
+	"tryxds/internal/incident"
 	"tryxds/internal/mesh"
 	"tryxds/internal/telemetry"
 	"tryxds/internal/traffic"
@@ -49,13 +51,18 @@ func run(stopped context.Context) error {
 	}
 
 	configs := xds.NewServer()
-	store := mesh.NewStore(configs.Publish)
+	work := apps.NewConfigurer()
+	store := mesh.NewStore(func(st mesh.State) {
+		configs.Publish(st)
+		work.Publish(st)
+	})
 	collector := telemetry.NewCollector(func() []mesh.Instance { return store.State().Instances })
 
 	ctx, cancel := context.WithCancelCause(stopped)
 	defer cancel(nil)
 	instances := fleet.New(ctx, runner, store)
-	ui := &http.Server{Addr: ":8090", Handler: api.New(instances, store, collector, configs.History, env("UI_DIR", "ui/dist"))}
+	incidents := incident.NewRunner(ctx, store)
+	ui := &http.Server{Addr: ":8090", Handler: api.New(instances, store, incidents, collector, configs.History, env("UI_DIR", "ui/dist"))}
 
 	// Instances outlive a control plane that was killed, so clear those first.
 	if err := runner.RemoveAll(ctx); err != nil {
@@ -70,6 +77,7 @@ func run(stopped context.Context) error {
 		}
 	}()
 
+	go work.Run(ctx)
 	go func() { cancel(fmt.Errorf("xds: %w", configs.Serve(ctx))) }()
 	go func() { cancel(fmt.Errorf("ui: %w", ui.ListenAndServe())) }()
 
@@ -87,7 +95,7 @@ func run(stopped context.Context) error {
 	slog.Info("mesh is up, UI at http://localhost:8090")
 
 	go collector.Run(ctx)
-	go traffic.Run(ctx, store.State)
+	go traffic.Run(ctx, store.State, incidents.Record)
 
 	<-ctx.Done()
 	if stopped.Err() != nil {

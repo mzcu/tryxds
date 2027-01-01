@@ -4,9 +4,13 @@ package mesh
 import (
 	"cmp"
 	"fmt"
+	"maps"
+	"math"
+	"math/rand/v2"
 	"regexp"
 	"slices"
 	"sync"
+	"time"
 )
 
 // Ports used inside every instance's network namespace.
@@ -17,6 +21,9 @@ const (
 	AppPort       = 8080  // app, loopback only, reachable only through the sidecar
 	TelemetryPort = 9090  // app telemetry, scraped by the control plane
 )
+
+// WorkPath is where apps take their Work, at TelemetryPort.
+const WorkPath = "/work"
 
 // Services in call order: each one calls the next.
 var Services = []string{"frontend", "orders", "inventory"}
@@ -181,13 +188,68 @@ func (e Ejection) Validate() error {
 type Limits struct {
 	Requests uint32 `json:"requests"` // at the same time
 	Retries  uint32 `json:"retries"`  // at the same time
+	// RetryBudgetPercent limits retries to a share of the requests in progress, but always
+	// allows one. It replaces Retries unless it is 0.
+	RetryBudgetPercent uint32 `json:"retryBudgetPercent"`
 }
 
 func (l Limits) Validate() error {
 	if l.Requests < 1 || l.Requests > 10_000 || l.Retries > 10_000 {
 		return fmt.Errorf("limits must be at most 10000, and at least 1 for requests")
 	}
+	if l.RetryBudgetPercent > 100 {
+		return fmt.Errorf("retryBudgetPercent must be at most 100")
+	}
 	return nil
+}
+
+// Work is how long each request keeps the instances of one service busy, and how many
+// requests they can work on. All other services take a few milliseconds and have no
+// limit.
+//
+// Unless StopsWhenCancelled, work is finished even if the caller gave up, as in an
+// application that does not notice. That is what lets a retry storm go on.
+type Work struct {
+	Service string `json:"service"` // empty turns it off
+	// The times are spread log-normally, so that a few requests take much longer.
+	MedianMs uint32 `json:"medianMs"`
+	P99Ms    uint32 `json:"p99Ms"`
+	Workers  uint32 `json:"workers"` // requests an instance works on at a time
+	Queue    uint32 `json:"queue"`   // requests that wait for a worker; more get a 503
+	// StopsWhenCancelled drops a request, waiting or in progress, once its caller gives up.
+	StopsWhenCancelled bool `json:"stopsWhenCancelled"`
+}
+
+func (w Work) Validate() error {
+	switch {
+	case w.Service != "" && !slices.Contains(Services, w.Service):
+		return fmt.Errorf("no service %q", w.Service)
+	case w.MedianMs < 1 || w.P99Ms < w.MedianMs || w.P99Ms > 10_000:
+		return fmt.Errorf("medianMs must be at least 1, and p99Ms between medianMs and 10000")
+	case w.Workers < 1 || w.Workers > 1000:
+		return fmt.Errorf("workers must be between 1 and 1000")
+	case w.Queue > 10_000:
+		return fmt.Errorf("queue must be at most 10000")
+	}
+	return nil
+}
+
+// sigma is the spread of the logarithm of the times.
+func (w Work) sigma() float64 {
+	const p99 = 2.326 // in standard deviations of a normal distribution
+	return math.Log(float64(w.P99Ms)/float64(w.MedianMs)) / p99
+}
+
+// Time picks how long one request takes.
+func (w Work) Time() time.Duration {
+	ms := float64(w.MedianMs) * math.Exp(w.sigma()*rand.NormFloat64())
+	return time.Duration(ms * float64(time.Millisecond))
+}
+
+// Capacity is how many requests per second one instance can finish.
+func (w Work) Capacity() float64 {
+	meanMs := float64(w.MedianMs) * math.Exp(w.sigma()*w.sigma()/2)
+	return float64(w.Workers) * 1000 / meanMs
 }
 
 // Retries make sidecars repeat failed calls to one service, preferring another
@@ -246,6 +308,7 @@ type Settings struct {
 	Ejection      Ejection      `json:"ejection"`
 	Limits        Limits        `json:"limits"`
 	Canary        Canary        `json:"canary"`
+	Work          Work          `json:"work"`
 	Faults        Faults        `json:"faults"`
 }
 
@@ -256,7 +319,7 @@ func (s Settings) Validate() error {
 	if s.TrafficRPS > 200 {
 		return fmt.Errorf("trafficRps must be at most 200")
 	}
-	return cmp.Or(s.LoadBalancing.Validate(), s.Retries.Validate(), s.Ejection.Validate(), s.Limits.Validate(), s.Canary.Validate(), s.Faults.Validate())
+	return cmp.Or(s.LoadBalancing.Validate(), s.Retries.Validate(), s.Ejection.Validate(), s.Limits.Validate(), s.Canary.Validate(), s.Work.Validate(), s.Faults.Validate())
 }
 
 // DefaultSettings are the settings at startup. The limits are Envoy's defaults.
@@ -268,6 +331,7 @@ func DefaultSettings() Settings {
 		Ejection:      Ejection{Seconds: 15},
 		Limits:        Limits{Requests: 1024, Retries: 3},
 		Canary:        Canary{Percent: 5},
+		Work:          Work{MedianMs: 40, P99Ms: 150, Workers: 4, Queue: 100},
 		Faults:        Faults{AbortStatus: 503},
 	}
 }
@@ -277,6 +341,15 @@ type State struct {
 	Settings  Settings
 	Instances []Instance
 	Overrides map[string]Faults // by instance ID
+}
+
+// WorkFor returns what an instance's app should do for each request. The service is
+// empty if the instance has no limits.
+func (s State) WorkFor(i Instance) Work {
+	if s.Settings.Work.Service != i.Service {
+		return Work{}
+	}
+	return s.Settings.Work
 }
 
 // FaultsFor returns the faults in effect for an instance.
@@ -356,6 +429,16 @@ func (s *Store) SetSettings(v Settings) error {
 	}
 	return s.update(func(st *State) error {
 		st.Settings = v
+		return nil
+	})
+}
+
+// Restore brings back the settings and overrides of an earlier state.
+func (s *Store) Restore(earlier State) {
+	_ = s.update(func(st *State) error {
+		st.Settings = earlier.Settings
+		st.Overrides = map[string]Faults{}
+		maps.Copy(st.Overrides, earlier.Overrides)
 		return nil
 	})
 }

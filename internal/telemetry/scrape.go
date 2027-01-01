@@ -21,6 +21,21 @@ type AppCounters struct {
 	InFlight   int64  `json:"inFlight"`
 	Goroutines int    `json:"goroutines"`
 	HeapBytes  uint64 `json:"heapBytes"`
+
+	// Only counted while the app's work is limited, see mesh.Work.
+	Arrived  int64 `json:"arrived"`
+	Rejected int64 `json:"rejected"` // the queue was full
+	Done     int64 `json:"done"`     // a worker was busy with it, also if it stopped early
+	Wasted   int64 `json:"wasted"`   // part of Done: the caller had given up
+	Busy     int64 `json:"busy"`     // workers in use now
+	Queued   int64 `json:"queued"`   // waiting now
+}
+
+// ScrapeApp reads the counters of the app at an address.
+func ScrapeApp(ctx context.Context, client *http.Client, ip string) (AppCounters, error) {
+	var c AppCounters
+	err := getJSON(ctx, client, fmt.Sprintf("http://%s:%d/", ip, mesh.TelemetryPort), &c)
+	return c, err
 }
 
 // hostCounters are one sidecar's counts of requests to one upstream address.
@@ -70,7 +85,9 @@ func scrape(ctx context.Context, client *http.Client, ip string) (sample, error)
 	}
 	s.hosts = clusters.parse()
 
-	return s, getJSON(ctx, client, fmt.Sprintf("http://%s:%d/", ip, mesh.TelemetryPort), &s.app)
+	var err error
+	s.app, err = ScrapeApp(ctx, client, ip)
+	return s, err
 }
 
 func getJSON(ctx context.Context, client *http.Client, url string, into any) error {

@@ -39,10 +39,13 @@ Can be changed from the UI while the mesh runs:
 
 - generated traffic and the request deadline
 - load balancing: round robin, random, by user (ring hash), least request with best of 2 or full scan; share of calls that stay in the datacenter; warm-up of new instances
-- retries with a timeout per attempt, ejection of failing instances (outlier detection), limits on concurrent requests and retries (circuit breakers)
+- retries with a timeout per attempt, ejection of failing instances (outlier detection), limits on concurrent requests and retries (circuit breakers), or a retry budget
 - canary: a share of calls to v2 of one service, only copies of them (mirroring), users who always get v2, retries on the other version
 - added latency and failures, for the whole mesh or one instance
+- capacity of one service: how long requests keep it busy, how many it works on at a time, how many wait
 - instances: add or remove in either datacenter, as v1 or v2
+
+The Retry storm page replays an incident with a fixed script and compares protections against it (`internal/incident`). `cmd/experiment` repeats the same runs and writes CSV.
 
 The UI can also send a single request, show which instances answered it, and choose them with a `dtab-local` header.
 
@@ -54,16 +57,20 @@ Needs only Docker.
 
 - Start: `docker compose up --build`, then open http://localhost:8090
 - Stop: Ctrl-C or `docker compose down`. The control plane removes the instances it started. If it was killed, the next start removes them.
+- Repeat the retry storm with each protection, with the mesh running: `docker compose exec -T controlplane /experiment -repeats 3 > runs.csv`. A run takes about 80 seconds, and there are 5 protections. The comparison is printed at the end.
 - Go checks: `go vet ./... && go test ./...`
 - UI: `cd ui && npm install && npm run build`. `npm run dev` serves the UI with live reload and uses the control plane on port 8090.
 
 ## Layout
 
 - `cmd/controlplane`: starts everything and cleans up on exit
-- `cmd/meshedapp`: the demo app. `/hello` and `/work?ms=` answer directly, `/call/{service}` and `/chain?via=a,b` call other services
+- `cmd/experiment`: replays the incident through the API and compares the runs
+- `cmd/meshedapp`: the demo app. `pool.go` limits how much work it can do. `/hello` and `/work?ms=` answer directly, `/call/{service}` and `/chain?via=a,b` call other services
 - `internal/mesh`: services, datacenters, replica counts, ports, settings and their limits. Start here to change the mesh
 - `internal/xds`: mesh state to Envoy resources, the ADS server, the history of updates, and the sidecar bootstrap
 - `internal/fleet`: adds and removes instances without failing requests
+- `internal/apps`: sends the apps their capacity when it changes
+- `internal/incident`: the script of the retry storm, its measurements, and the summary of a run
 - `internal/docker`: runs instances as containers
 - `internal/telemetry`: scrapes sidecars and apps, computes rates
 - `internal/traffic`: load generator, and single requests sent from the UI
@@ -72,10 +79,10 @@ Needs only Docker.
 
 ## How it works
 
-- Compose runs only the control plane, which has the Docker socket mounted and publishes its port on 127.0.0.1 only. It starts two containers per instance: the app, and Envoy in the app's network namespace, so the two share localhost as in a Kubernetes pod. Both programs are in one image.
+- Compose runs only the control plane, which has the Docker socket mounted and publishes its port on 127.0.0.1 only. It starts two containers per instance: the app, and Envoy in the app's network namespace, so the two share localhost as in a Kubernetes pod. All programs are in one image.
 - The control plane labels both containers of an instance with the Compose project and the instance's service, so Docker tools group them under `frontend`, `orders` and `inventory`. `docker compose ps` lists only the control plane; use `docker ps --filter label=tryxds.instance` for the instances.
 - Requests go frontend → orders → inventory. The app listens on loopback only, so inbound traffic must pass its sidecar on port 15006. The app calls others through 127.0.0.1:15001, where the sidecar routes by Host header.
-- Exceptions to "all traffic goes through Envoy": the control plane reads Envoy's admin port (15000) and the app's telemetry port (9090) directly, so that scraping does not show up in the telemetry.
+- Exceptions to "all traffic goes through Envoy": the control plane reads Envoy's admin port (15000), and reads and sets the app's telemetry port (9090), directly, so that this does not show up in the telemetry.
 - An instance is `starting`, `ready` or `stopping`. It has its configuration from the start, as Envoy does not report ready without, but it is in the endpoints only while ready. A removed one gets 5 seconds to finish its requests. Numbers in IDs are not used again.
 - Datacenter share: at 0, all instances of a service are treated alike. From 1 to 99, locality weights choose the datacenter first and then the algorithm chooses in it. At 100, other datacenters have a lower priority and get calls only if no local instance is healthy. Endpoints therefore differ by the caller's datacenter.
 - Requests carry an `x-user` header with one of 100 users, which the app passes on. Ring hash goes by it.
@@ -88,6 +95,11 @@ Needs only Docker.
 - For that, endpoints are labelled with their instance's ID. An outbound route for requests with the header makes a filter (`header_to_metadata`) copy the ID to the request's metadata, and the subset load balancer, which wraps the configured algorithm in every service cluster, then considers only that endpoint (`internal/xds/dtab.go`). The routes know no instances, so adding or removing one changes only endpoints.
 - IDs of v2 instances contain the version, as in `orders-v2-east-1`. The route for the header picks the version's cluster by that.
 - The deadline applies to the whole mesh. Faults are mesh-wide, or replaced as a whole for one instance, and are injected by the sidecar of the instance receiving the request.
+- A service with limited capacity has workers and a queue per instance. Times are spread log-normally between a median and a p99. Other services take 5 to 20 ms and have no limit. Added latency (a fault) happens in the sidecar and uses no capacity, so it cannot overload anything.
+- Work is finished even if the caller gave up, as in an application that does not notice, unless "Stop when the caller gives up" is set. The wasted capacity is what keeps a retry storm going: with the setting, even unlimited retries do not cause one that lasts.
+- Generated requests arrive at random, as from independent users, so there are short bursts.
+- The incident saves the settings and overrides, sets its own, and restores them at the end. Changes to the mesh get 409 while it runs, and it needs exactly the initial instances, as the script is tuned to their capacity. Each run first waits until inventory has nothing left to do. Results are kept in memory.
+- The incident measures requests where they are generated, and calls and waste in the inventory apps, every second. A second is shown only once all its requests must have been answered.
 
 - Every sidecar has its own version number per configuration type, which goes up only when the content changes, so a change is sent only to the sidecars and types it affects. The last 500 updates are kept in memory.
 
@@ -101,6 +113,7 @@ Needs only Docker.
 - Service clusters have Envoy's panic mode off (`healthy_panic_threshold: 0`). With it, a chosen instance would still get requests after its ejection.
 - Envoy rejects regexes with a program size over 100. The sidecar bootstrap raises that to 2000 for the `dtab-local` routes and for long lists of canary users.
 - Calls to a version without ready instances fail. Envoy does not use the other version instead. Mirrored calls fail unnoticed.
+- A retry budget replaces the fixed limit on retries. Envoy always allows 3 retries at a time under it by default, which at the traffic here is more than the budget itself. `min_retry_concurrency` is therefore set to 1.
 - Envoy allows 3 retries at a time per cluster by default (circuit breaker). The limits in the UI start at Envoy's defaults.
 - Calls over the request limit are counted in `upstream_rq_active_overflow`, not `upstream_rq_pending_overflow`.
 - Ejection goes by what a caller sees. An instance that only passes on failures of a service it calls can be ejected as well, which is easiest to see with 100% local calls.

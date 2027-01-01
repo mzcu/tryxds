@@ -21,6 +21,17 @@ export interface Ejection {
 export interface Limits {
   requests: number
   retries: number
+  retryBudgetPercent: number // replaces retries unless 0
+}
+
+/** How long requests keep one service busy, and how many it can work on. */
+export interface Work {
+  service: string
+  medianMs: number
+  p99Ms: number
+  workers: number
+  queue: number
+  stopsWhenCancelled: boolean
 }
 
 export interface Retries {
@@ -43,6 +54,7 @@ export interface Settings {
   retries: Retries
   ejection: Ejection
   limits: Limits
+  work: Work
   deadlineMs: number
   trafficRps: number
   faults: Faults
@@ -93,6 +105,49 @@ export interface Mesh {
   settings: Settings
   instances: Instance[]
   edges: Edge[]
+}
+
+export type Protection = 'unlimited' | 'fixed_limit' | 'budget' | 'no_retries' | 'app_stops'
+export type PhaseName = 'before' | 'slow' | 'after'
+
+/** One second of a run. The fields after p99Ms are about inventory. */
+export interface Point {
+  second: number
+  phase: PhaseName
+  sent: number
+  ok: number
+  p50Ms: number | null
+  p99Ms: number | null
+  arrived: number | null
+  rejected: number | null
+  done: number | null
+  wasted: number | null
+  queued: number | null
+}
+
+export interface Run {
+  id: number
+  protection: Protection
+  state: 'preparing' | 'running' | 'complete' | 'stopped'
+  error: string
+  second: number
+  points: Point[]
+  /** By phase, absent for phases not reached. */
+  summary: {
+    ok: Partial<Record<PhaseName, number>>
+    attemptsPerRequest: Partial<Record<PhaseName, number>>
+    wasted: Partial<Record<PhaseName, number>>
+    recoverySeconds: number | null
+  }
+}
+
+export interface Incident {
+  protections: Protection[]
+  phases: { name: PhaseName; seconds: number }[]
+  trafficRps: number
+  slowdown: number
+  capacityRps: number
+  runs: Run[] // newest first
 }
 
 /** The outcome of a single request. */
@@ -151,6 +206,10 @@ export const addInstance = (service: string, dc: string, version: string) =>
 export const removeInstance = (id: string) => request('DELETE', `/instances/${id}`)
 export const putFaults = (id: string, f: Faults) => request('PUT', `/instances/${id}/faults`, f)
 export const deleteFaults = (id: string) => request('DELETE', `/instances/${id}/faults`)
+
+export const getIncident = () => request<Incident>('GET', '/incident')
+export const startIncident = (protection: Protection) => request<Incident>('POST', '/incident', { protection })
+export const stopIncident = () => request<Incident>('DELETE', '/incident')
 
 export const sendRequest = (entry: string, dtab: string) => request<Answer>('POST', '/requests', { entry, dtab })
 

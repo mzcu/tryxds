@@ -13,9 +13,9 @@ COPY cmd cmd
 COPY internal internal
 RUN CGO_ENABLED=0 go build -o /out/ ./cmd/...
 
-# One image for both programs; the control plane starts the app with its own entrypoint.
+# One image for all programs; the control plane starts the app with its own entrypoint.
 FROM gcr.io/distroless/static-debian12
-COPY --from=build /out/controlplane /out/meshedapp /
+COPY --from=build /out/controlplane /out/experiment /out/meshedapp /
 COPY --from=ui /ui/dist /ui
 ENV UI_DIR=/ui
 ENTRYPOINT ["/controlplane"]
